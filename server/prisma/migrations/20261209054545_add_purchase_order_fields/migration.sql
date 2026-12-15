@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "PurchaseOrder" ADD COLUMN     "notes" TEXT,
+ADD COLUMN     "orderDate" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
