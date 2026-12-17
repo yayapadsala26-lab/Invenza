@@ -1,57 +1,13 @@
-# Invenza – Inventory Management System
+# Invenza — Inventory Management System
 
-Invenza is a web-based Inventory Management System designed to help businesses manage products, suppliers, warehouses, purchase orders, sales orders, and stock efficiently.
+Invenza is an inventory management system built using React, TypeScript, Node.js, Express.js, and PostgreSQL.
 
-It provides a centralized dashboard and reporting system to make inventory tracking and business operations easier.
-
-## 1. Project Overview
-
-**Project Name:** Invenza  
-**Project Type:** Inventory Management System  
-**Architecture:** Full-stack web application
-
-### Main Features
-
-- Dashboard with inventory statistics and summaries.
-- Product management.
-- Purchase order management.
-- Sales order management.
-- Supplier management.
-- Warehouse management.
-- Stock tracking and monitoring.
-- Reports and Analysis.
-
-## 2. Modules
-
-| Module | Description |
-|---|---|
-| Dashboard | Displays important inventory information. |
-| Products | Manages product information and pricing. |
-| Purchase Orders | Manages orders placed with suppliers. |
-| Sales Orders | Manages customer sales orders. |
-| Suppliers | Stores and manages supplier information. |
-| Warehouses | Manages warehouse information. |
-| Stock | Tracks available inventory quantities. |
-| Reports & Analysis | Displays six inventory and business reports. |
-
-### Reports & Analysis
-
-The application includes six reports:
-
-1. Stock Value Report
-2. Top-Selling Products Report
-3. Slow-Moving Products Report
-4. Supplier Comparison Report
-5. Purchases vs Sales Report
-6. Low-Stock Report
-
-## 3. Technologies Used
+## Technologies Used
 
 ### Frontend
 - React
 - TypeScript
 - Vite
-- React Router DOM
 - Tailwind CSS
 - Recharts
 - Lucide React
@@ -61,71 +17,47 @@ The application includes six reports:
 - Express.js
 - TypeScript
 - PostgreSQL
-- Prisma ORM
-- PostgreSQL `pg` driver
+- pg (node-postgres)
 
-### Development Tools
-- Visual Studio Code
-- npm
-- Git
-
-## 4. Project Folder Structure
+## Project Structure
 
 ```text
-invenza/
-│
+Invenza/
 ├── client/
-│   ├── src/
-│   │   ├── assets/
-│   │   ├── components/
-│   │   ├── layouts/
-│   │   ├── pages/
-│   │   ├── services/
-│   │   ├── types/
-│   │   ├── App.tsx
-│   │   ├── App.css
-│   │   ├── index.css
-│   │   └── main.tsx
-│   └── package.json
-│
 ├── server/
-│   ├── src/
-│   │   ├── generated/
-│   │   ├── lib/
-│   │   ├── routes/
-│   │   └── index.ts
-│   ├── prisma/
-│   │   └── schema.prisma
-│   ├── .env
-│   └── package.json
-│
+│   └── src/
+├── shared/
+├── db/
+│   └── queries/
+│       ├── schema.sql
+│       └── seed.sql
 └── README.md
 ```
 
-## 5. Installation and Setup
-
-### Prerequisites
-
-Install the following before running the project:
+## Requirements
 
 - Node.js
 - PostgreSQL
+- Git
 - Visual Studio Code
 
-### Step 1: Clone or Download the Project
+## Installation
 
-Open the project folder in Visual Studio Code.
+### 1. Clone the repository
 
-### Step 2: Install Frontend Dependencies
+```bash
+git clone YOUR_GITHUB_REPOSITORY_URL
+cd Invenza
+```
 
-Open a terminal:
+### 2. Install frontend dependencies
 
 ```powershell
 cd client
 npm.cmd install
 ```
 
-### Step 3: Install Backend Dependencies
+### 3. Install backend dependencies
 
 Open another terminal:
 
@@ -134,36 +66,57 @@ cd server
 npm.cmd install
 ```
 
-### Step 4: Configure the Database
+### 4. Configure environment variables
 
-Create a PostgreSQL database.
+Create a `.env` file inside the server folder.
 
-Create a `.env` file inside the `server` folder and configure your database connection:
+Copy the structure from `.env.example` and update the PostgreSQL password.
+
+Example:
 
 ```env
-DATABASE_URL="your_postgresql_connection_string"
+DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@localhost:5432/invenza_db"
+PORT=5000
 ```
 
-Replace the placeholder with your actual PostgreSQL connection string.
+Never upload your real `.env` file to GitHub.
 
-Do not share your `.env` file or upload database passwords to GitHub.
+### 5. Create the PostgreSQL database
 
-### Step 5: Start the Backend
+Create a PostgreSQL database named:
 
-In the backend terminal:
+```text
+invenza_db
+```
+
+### 6. Execute the database schema
+
+Open PostgreSQL pgAdmin, select `invenza_db`, open Query Tool, and execute the SQL in:
+
+`db/queries/schema.sql`
+
+### 7. Insert database seed data
+
+Execute the SQL in:
+
+`db/queries/seed.sql`
+
+Only run the seed script if you want the supplied initial data.
+
+### 8. Start the backend
 
 ```powershell
 cd server
 npm.cmd run dev
 ```
 
-The backend runs on:
+Backend:
 
 `http://localhost:5000`
 
-### Step 6: Start the Frontend
+### 9. Start the frontend
 
-In another terminal:
+Open another terminal:
 
 ```powershell
 cd client
@@ -174,71 +127,26 @@ Open the local URL displayed by Vite, usually:
 
 `http://localhost:5173`
 
-## 6. Production Build
+## Production Build
 
-### Frontend Build
-
-```powershell
-cd client
-npm.cmd run build
-```
-
-### Backend Build
+Backend:
 
 ```powershell
 cd server
 npm.cmd run build
 ```
 
-Both production builds have been tested successfully.
+Frontend:
 
-## 7. API Endpoints
+```powershell
+cd client
+npm.cmd run build
+```
 
-The backend provides REST API endpoints for the application modules.
+## Database
 
-### Main API Routes
+Invenza uses PostgreSQL with the `pg` package and SQL queries. Database structure is maintained through SQL scripts.
 
-| Module | Endpoint |
-|---|---|
-| Suppliers | `/api/suppliers` |
-| Products | `/api/products` |
-| Purchase Orders | `/api/purchase-orders` |
-| Sales Orders | `/api/sales-orders` |
-| Warehouses | `/api/warehouses` |
-| Stock | `/api/stock` |
-| Reports | `/api/reports` |
-| Health Check | `/api/health` |
+## Project Status
 
-### Reports API
-
-- `/api/reports/stock-value`
-- `/api/reports/top-products`
-- `/api/reports/slow-moving`
-- `/api/reports/supplier-comparison`
-- `/api/reports/purchases-vs-sales`
-- `/api/reports/low-stock`
-
-## 8. Project Objectives
-
-The main objectives of Invenza are:
-
-- Simplify inventory management.
-- Maintain accurate product and stock records.
-- Organize suppliers and warehouses.
-- Track purchase and sales orders.
-- Identify low-stock products.
-- Generate useful business reports.
-- Improve inventory monitoring and decision-making.
-
-## 9. Project Status
-
-**Development Status:** Completed and tested.
-
-- Frontend production build: Successful.
-- Backend production build: Successful.
-- Application modules: Tested.
-- Reports and Analysis: All six reports working.
-
----
-
-**Invenza – Smart Inventory Management Made Simple.**
+This repository contains the Invenza inventory management application. Installation, database setup, and build instructions are documented above. Verify them in the target environment before describing the project as fully tested.
