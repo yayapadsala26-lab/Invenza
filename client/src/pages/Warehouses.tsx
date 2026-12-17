@@ -7,6 +7,8 @@ import {
 } from "lucide-react";
 
 const API_URL = "http://localhost:5000/api/warehouses";
+const STOCK_URL = "http://localhost:5000/api/stock";
+const PRODUCTS_URL = "http://localhost:5000/api/products";
 
 interface WarehouseItem {
   id: number;
@@ -14,6 +16,15 @@ interface WarehouseItem {
   city: string;
   totalStock: number;
   productCount: number;
+}
+
+interface Product {
+  id: number;
+  sku: string;
+  name: string;
+  category: string;
+  price: number;
+  stock: number;
 }
 
 interface InventoryItem {
@@ -50,9 +61,12 @@ async function readResponse<T>(response: Response): Promise<T> {
 
 export default function Warehouses() {
   const [warehouses, setWarehouses] = useState<WarehouseItem[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [pageError, setPageError] = useState("");
+
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
@@ -64,21 +78,40 @@ export default function Warehouses() {
 
   const [selectedWarehouse, setSelectedWarehouse] =
     useState<WarehouseInventory | null>(null);
+
   const [inventoryLoading, setInventoryLoading] = useState(false);
   const [inventoryError, setInventoryError] = useState("");
 
-  const loadWarehouses = useCallback(async () => {
+  const [showProductForm, setShowProductForm] = useState(false);
+  const [selectedSku, setSelectedSku] = useState("");
+  const [quantity, setQuantity] = useState("1");
+  const [productSaving, setProductSaving] = useState(false);
+  const [productError, setProductError] = useState("");
+
+  const [adjustingSku, setAdjustingSku] = useState<string | null>(null);
+  const [adjustmentQuantity, setAdjustmentQuantity] = useState("");
+  const [adjustmentSaving, setAdjustmentSaving] = useState(false);
+
+  const loadData = useCallback(async () => {
     try {
       setLoading(true);
       setPageError("");
 
-      const response = await fetch(API_URL);
-      const data = await readResponse<WarehouseItem[]>(response);
+      const [warehouseResponse, productResponse] = await Promise.all([
+        fetch(API_URL),
+        fetch(PRODUCTS_URL),
+      ]);
 
-      setWarehouses(data);
+      const [warehouseData, productData] = await Promise.all([
+        readResponse<WarehouseItem[]>(warehouseResponse),
+        readResponse<Product[]>(productResponse),
+      ]);
+
+      setWarehouses(warehouseData);
+      setProducts(productData);
     } catch (error) {
       setPageError(
-        error instanceof Error ? error.message : "Unable to load warehouses."
+        error instanceof Error ? error.message : "Unable to load inventory."
       );
     } finally {
       setLoading(false);
@@ -86,8 +119,8 @@ export default function Warehouses() {
   }, []);
 
   useEffect(() => {
-    void loadWarehouses();
-  }, [loadWarehouses]);
+    void loadData();
+  }, [loadData]);
 
   const filteredWarehouses = useMemo(
     () =>
@@ -150,7 +183,7 @@ export default function Warehouses() {
     const cleanCity = city.trim();
 
     if (!cleanName || !cleanCity) {
-      setFormError("Please enter both the warehouse name and city.");
+      setFormError("Please enter both warehouse name and city.");
       return;
     }
 
@@ -174,13 +207,20 @@ export default function Warehouses() {
         {
           method: editingId !== null ? "PUT" : "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: cleanName, city: cleanCity }),
+          body: JSON.stringify({
+            name: cleanName,
+            city: cleanCity,
+          }),
         }
       );
 
       await readResponse(response);
-      await loadWarehouses();
-      closeForm();
+      await loadData();
+
+      setShowForm(false);
+      setEditingId(null);
+      setName("");
+      setCity("");
     } catch (error) {
       setFormError(
         error instanceof Error ? error.message : "Unable to save warehouse."
@@ -192,7 +232,7 @@ export default function Warehouses() {
 
   const handleDelete = async (warehouse: WarehouseItem) => {
     const confirmed = window.confirm(
-      `Delete "${warehouse.name}" in ${warehouse.city}?\n\nWarehouses with stock or linked order history cannot be deleted.`
+      `Delete "${warehouse.name}" in ${warehouse.city}?\n\nWarehouses with stock or linked history cannot be deleted.`
     );
 
     if (!confirmed) return;
@@ -205,7 +245,7 @@ export default function Warehouses() {
       });
 
       await readResponse(response);
-      await loadWarehouses();
+      await loadData();
     } catch (error) {
       window.alert(
         error instanceof Error ? error.message : "Unable to delete warehouse."
@@ -216,14 +256,19 @@ export default function Warehouses() {
   };
 
   const openInventory = async (warehouse: WarehouseItem) => {
+    await fetchInventory(warehouse.id);
+  };
+
+  const fetchInventory = async (warehouseId: number) => {
     try {
-      setSelectedWarehouse(null);
       setInventoryError("");
       setInventoryLoading(true);
 
-      const response = await fetch(`${API_URL}/${warehouse.id}/inventory`);
-      const data = await readResponse<WarehouseInventory>(response);
+      const response = await fetch(
+        `${API_URL}/${warehouseId}/inventory`
+      );
 
+      const data = await readResponse<WarehouseInventory>(response);
       setSelectedWarehouse(data);
     } catch (error) {
       setInventoryError(
@@ -234,11 +279,134 @@ export default function Warehouses() {
     }
   };
 
+  const refreshInventory = async () => {
+    if (!selectedWarehouse) return;
+
+    const warehouseId = selectedWarehouse.warehouse.id;
+
+    await loadData();
+    await fetchInventory(warehouseId);
+  };
+
   const closeInventory = () => {
     setSelectedWarehouse(null);
     setInventoryError("");
+    setShowProductForm(false);
+    setAdjustingSku(null);
   };
 
+  // All products remain selectable, including products
+  // already assigned to this warehouse.
+  const availableProducts = products;
+
+  // ADD PRODUCT TO WAREHOUSE
+  const handleAddProduct = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setProductError("");
+
+    if (!selectedWarehouse || !selectedSku) {
+      setProductError("Please select a product.");
+      return;
+    }
+
+    const parsedQuantity = Number(quantity);
+
+    if (!Number.isInteger(parsedQuantity) || parsedQuantity <= 0) {
+      setProductError("Enter a valid quantity greater than zero.");
+      return;
+    }
+
+    const warehouseId = selectedWarehouse.warehouse.id;
+
+    try {
+      setProductSaving(true);
+
+      const response = await fetch(
+        `${API_URL}/${warehouseId}/products`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            productSku: selectedSku,
+            quantity: parsedQuantity,
+          }),
+        }
+      );
+
+      await readResponse(response);
+
+      setShowProductForm(false);
+      setSelectedSku("");
+      setQuantity("1");
+      setProductError("");
+
+      await loadData();
+      await fetchInventory(warehouseId);
+    } catch (error) {
+      setProductError(
+        error instanceof Error ? error.message : "Unable to add product."
+      );
+    } finally {
+      setProductSaving(false);
+    }
+  };
+
+  // ADJUST QUANTITY IN THIS WAREHOUSE
+  const handleAdjustment = async (
+    event: FormEvent<HTMLFormElement>,
+    sku: string
+  ) => {
+    event.preventDefault();
+
+    if (!selectedWarehouse) return;
+
+    const parsedQuantity = Number(adjustmentQuantity);
+
+    if (!Number.isInteger(parsedQuantity) || parsedQuantity < 0) {
+      setInventoryError("Enter a valid whole-number quantity.");
+      return;
+    }
+
+    const warehouseId = selectedWarehouse.warehouse.id;
+
+    try {
+      setAdjustmentSaving(true);
+      setInventoryError("");
+
+      const response = await fetch(`${STOCK_URL}/movements`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          productSku: sku,
+          warehouseId,
+          type: "ADJUST",
+          quantity: parsedQuantity,
+        }),
+      });
+
+      await readResponse(response);
+
+      setAdjustingSku(null);
+      setAdjustmentQuantity("");
+
+      await loadData();
+      await fetchInventory(warehouseId);
+    } catch (error) {
+      setInventoryError(
+        error instanceof Error ? error.message : "Unable to adjust stock."
+      );
+    } finally {
+      setAdjustmentSaving(false);
+    }
+  };
+
+  const getStatus = (quantity: number) => {
+    if (quantity <= 0) return "Out of Stock";
+    if (quantity <= 5) return "Low Stock";
+    return "In Stock";
+  };
+
+  // WAREHOUSE INVENTORY VIEW
   if (selectedWarehouse) {
     return (
       <div className="warehouses-page">
@@ -255,12 +423,12 @@ export default function Warehouses() {
               {selectedWarehouse.warehouse.city}
             </p>
           </div>
-          <button className="warehouse-refresh-btn" onClick={() => {
-            const current = warehouses.find(
-              (item) => item.id === selectedWarehouse.warehouse.id
-            );
-            if (current) void openInventory(current);
-          }}>
+
+          <button
+            className="warehouse-refresh-btn"
+            onClick={() => void refreshInventory()}
+            disabled={inventoryLoading}
+          >
             <RefreshCw size={16} /> Refresh
           </button>
         </div>
@@ -268,25 +436,65 @@ export default function Warehouses() {
         <div className="warehouse-stats">
           <div className="warehouse-stat-card">
             <div className="warehouse-stat-icon"><Boxes size={22} /></div>
-            <div><p>Total Stock Units</p><h2>{selectedWarehouse.totalStock.toLocaleString()}</h2></div>
+            <div>
+              <p>Total Stock Units</p>
+              <h2>{selectedWarehouse.totalStock.toLocaleString()}</h2>
+            </div>
           </div>
+
           <div className="warehouse-stat-card">
             <div className="warehouse-stat-icon"><Package size={22} /></div>
-            <div><p>Products Stored</p><h2>{selectedWarehouse.productCount}</h2></div>
+            <div>
+              <p>Products Stored</p>
+              <h2>{selectedWarehouse.productCount}</h2>
+            </div>
           </div>
+
           <div className="warehouse-stat-card">
             <div className="warehouse-stat-icon"><MapPin size={22} /></div>
-            <div><p>Warehouse City</p><h2 className="warehouse-city-stat">{selectedWarehouse.warehouse.city}</h2></div>
+            <div>
+              <p>Warehouse City</p>
+              <h2 className="warehouse-city-stat">
+                {selectedWarehouse.warehouse.city}
+              </h2>
+            </div>
           </div>
         </div>
+
+        {inventoryError && (
+          <div className="warehouse-error">
+            <AlertCircle size={17} /> {inventoryError}
+            <button onClick={() => setInventoryError("")}>Dismiss</button>
+          </div>
+        )}
 
         <section className="panel warehouse-panel">
           <div className="warehouse-toolbar">
             <div>
               <h2>Products in this Warehouse</h2>
-              <p>Live quantities retrieved from your PostgreSQL inventory.</p>
+              <p>Manage products and their warehouse-specific quantities.</p>
             </div>
+
+            <button
+              className="primary-btn"
+              onClick={() => {
+                setProductError("");
+                setSelectedSku("");
+                setQuantity("1");
+                setShowProductForm(true);
+              }}
+              disabled={products.length === 0}
+            >
+              <Plus size={18} /> Add Product
+            </button>
           </div>
+
+          {products.length === 0 && (
+            <p className="warehouse-hint">
+              No products have been created yet. Create products in the
+              Products section first.
+            </p>
+          )}
 
           <div className="warehouse-table-wrapper">
             <table className="warehouse-table warehouse-inventory-table">
@@ -298,39 +506,55 @@ export default function Warehouses() {
                   <th>Unit Price</th>
                   <th>Quantity</th>
                   <th>Status</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
+
               <tbody>
-                {inventoryLoading ? (
-                  <tr><td colSpan={6}>Loading inventory...</td></tr>
-                ) : selectedWarehouse.items.length > 0 ? (
+                {selectedWarehouse.items.length > 0 ? (
                   selectedWarehouse.items.map((item) => (
                     <tr key={item.id}>
                       <td><strong>{item.name}</strong></td>
                       <td className="warehouse-id">{item.sku}</td>
                       <td>{item.category}</td>
-                      <td>₹{Number(item.price).toLocaleString("en-IN", { minimumFractionDigits: 2 })}</td>
+                      <td>
+                        ₹{Number(item.price).toLocaleString("en-IN", {
+                          minimumFractionDigits: 2,
+                        })}
+                      </td>
                       <td><strong>{item.quantity}</strong></td>
                       <td>
                         <span className={`warehouse-status ${
-                          item.status === "In Stock"
+                          getStatus(item.quantity) === "In Stock"
                             ? "warehouse-status-good"
-                            : item.status === "Low Stock"
+                            : getStatus(item.quantity) === "Low Stock"
                               ? "warehouse-status-low"
                               : "warehouse-status-out"
                         }`}>
-                          {item.status}
+                          {getStatus(item.quantity)}
                         </span>
+                      </td>
+                      <td>
+                        <button
+                          className="warehouse-edit-btn"
+                          title="Adjust quantity"
+                          onClick={() => {
+                            setAdjustingSku(item.sku);
+                            setAdjustmentQuantity(String(item.quantity));
+                          }}
+                        >
+                          <Pencil size={16} />
+                        </button>
                       </td>
                     </tr>
                   ))
                 ) : (
                   <tr>
-                    <td colSpan={6}>
+                    <td colSpan={7}>
                       <div className="warehouse-empty">
                         <Package size={36} />
-                        <h3>No stock in this warehouse</h3>
-                        <p>Products assigned to this warehouse will appear here.</p>
+                        <h3>No products in this warehouse</h3>
+                        <p>Use Add Product to assign your first product.</p>
                       </div>
                     </td>
                   </tr>
@@ -339,21 +563,174 @@ export default function Warehouses() {
             </table>
           </div>
         </section>
+
+        {/* ADD PRODUCT MODAL */}
+        {showProductForm && (
+          <div className="warehouse-modal-overlay">
+            <div className="warehouse-modal">
+              <div className="warehouse-modal-header">
+                <div>
+                  <span className="warehouse-eyebrow">INVENTORY ASSIGNMENT</span>
+                  <h2>Add Product to Warehouse</h2>
+                  <p>{selectedWarehouse.warehouse.name}</p>
+                </div>
+
+                <button
+                  className="warehouse-modal-close"
+                  type="button"
+                  onClick={() => setShowProductForm(false)}
+                  disabled={productSaving}
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <form onSubmit={handleAddProduct}>
+                <div className="warehouse-form-group">
+                  <label>Choose Product <span>*</span></label>
+                  <select
+                    value={selectedSku}
+                    onChange={(event) => setSelectedSku(event.target.value)}
+                    required
+                  >
+                    <option value="">Select an existing product</option>
+                    {availableProducts.map((product) => (
+                      <option key={product.id} value={product.sku}>
+                        {product.name} ({product.sku})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="warehouse-form-group">
+                  <label>Quantity to Add <span>*</span></label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={quantity}
+                    onChange={(event) => setQuantity(event.target.value)}
+                    required
+                  />
+                </div>
+
+                <p className="warehouse-hint">
+                  If this product is already in the warehouse, the entered
+                  quantity will be added to its existing quantity.
+                </p>
+
+                {productError && (
+                  <div className="warehouse-form-error">
+                    <AlertTriangle size={16} /> {productError}
+                  </div>
+                )}
+
+                <div className="warehouse-form-actions">
+                  <button
+                    type="button"
+                    className="warehouse-cancel-btn"
+                    onClick={() => setShowProductForm(false)}
+                    disabled={productSaving}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="primary-btn"
+                    disabled={productSaving}
+                  >
+                    <Plus size={16} />
+                    {productSaving ? "Adding..." : "Add Product"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* ADJUST QUANTITY MODAL */}
+        {adjustingSku && (
+          <div className="warehouse-modal-overlay">
+            <div className="warehouse-modal">
+              <div className="warehouse-modal-header">
+                <div>
+                  <span className="warehouse-eyebrow">STOCK MANAGEMENT</span>
+                  <h2>Adjust Product Quantity</h2>
+                  <p>{adjustingSku}</p>
+                </div>
+
+                <button
+                  className="warehouse-modal-close"
+                  onClick={() => setAdjustingSku(null)}
+                  type="button"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <form
+                onSubmit={(event) => void handleAdjustment(event, adjustingSku)}
+              >
+                <div className="warehouse-form-group">
+                  <label>New Total Quantity <span>*</span></label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={adjustmentQuantity}
+                    onChange={(event) =>
+                      setAdjustmentQuantity(event.target.value)
+                    }
+                    required
+                  />
+                </div>
+
+                <p className="warehouse-hint">
+                  This sets the exact quantity in this warehouse. Other
+                  warehouses remain unchanged.
+                </p>
+
+                <div className="warehouse-form-actions">
+                  <button
+                    type="button"
+                    className="warehouse-cancel-btn"
+                    onClick={() => setAdjustingSku(null)}
+                    disabled={adjustmentSaving}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="primary-btn"
+                    disabled={adjustmentSaving}
+                  >
+                    {adjustmentSaving ? "Updating..." : "Save Quantity"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
 
+  // WAREHOUSE DIRECTORY
   return (
     <div className="warehouses-page">
       <div className="page-heading warehouse-heading">
         <div>
           <span className="warehouse-eyebrow">INVENTORY MANAGEMENT</span>
           <h1>Warehouses</h1>
-          <p>Manage storage locations and monitor inventory across your warehouses.</p>
+          <p>Manage storage locations and monitor inventory across warehouses.</p>
         </div>
 
         <div className="warehouse-heading-actions">
-          <button className="warehouse-refresh-btn" onClick={() => void loadWarehouses()} disabled={loading}>
+          <button
+            className="warehouse-refresh-btn"
+            onClick={() => void loadData()}
+            disabled={loading}
+          >
             <RefreshCw size={16} /> Refresh
           </button>
           <button className="primary-btn" onClick={openAddForm} disabled={loading}>
@@ -382,9 +759,19 @@ export default function Warehouses() {
       </div>
 
       <div className="warehouse-secondary-summary">
-        <span><Building2 size={17} /> {emptyWarehouses} warehouse{emptyWarehouses === 1 ? "" : "s"} currently have no stock</span>
+        <span>
+          <Building2 size={17} /> {emptyWarehouses} warehouse
+          {emptyWarehouses === 1 ? "" : "s"} currently have no stock
+        </span>
         <span>{filteredWarehouses.length} of {warehouses.length} warehouses shown</span>
       </div>
+
+      {pageError && (
+        <div className="warehouse-error">
+          <AlertCircle size={17} /> {pageError}
+          <button onClick={() => void loadData()}>Try Again</button>
+        </div>
+      )}
 
       <section className="panel warehouse-panel">
         <div className="warehouse-toolbar">
@@ -401,19 +788,16 @@ export default function Warehouses() {
               onChange={(event) => setSearch(event.target.value)}
             />
             {search && (
-              <button className="warehouse-clear-search" onClick={() => setSearch("")} aria-label="Clear search">
+              <button
+                className="warehouse-clear-search"
+                onClick={() => setSearch("")}
+                aria-label="Clear search"
+              >
                 <X size={16} />
               </button>
             )}
           </div>
         </div>
-
-        {pageError && (
-          <div className="warehouse-error">
-            <AlertCircle size={17} /> {pageError}
-            <button onClick={() => void loadWarehouses()}>Try Again</button>
-          </div>
-        )}
 
         <div className="warehouse-table-wrapper">
           <table className="warehouse-table">
@@ -427,31 +811,63 @@ export default function Warehouses() {
                 <th>Actions</th>
               </tr>
             </thead>
+
             <tbody>
               {loading ? (
-                <tr><td colSpan={6}><div className="warehouse-empty">Loading warehouses...</div></td></tr>
+                <tr>
+                  <td colSpan={6}>Loading warehouses...</td>
+                </tr>
               ) : filteredWarehouses.length > 0 ? (
                 filteredWarehouses.map((warehouse) => (
                   <tr key={warehouse.id}>
-                    <td className="warehouse-id">#{String(warehouse.id).padStart(3, "0")}</td>
+                    <td className="warehouse-id">
+                      #{String(warehouse.id).padStart(3, "0")}
+                    </td>
                     <td>
                       <div className="warehouse-name-cell">
-                        <div className="warehouse-row-icon"><Warehouse size={18} /></div>
+                        <div className="warehouse-row-icon">
+                          <Warehouse size={18} />
+                        </div>
                         <strong>{warehouse.name}</strong>
                       </div>
                     </td>
-                    <td><span className="warehouse-city"><MapPin size={14} />{warehouse.city || "—"}</span></td>
-                    <td><span className="warehouse-count">{warehouse.productCount}</span></td>
-                    <td><strong>{Number(warehouse.totalStock).toLocaleString()}</strong></td>
+                    <td>
+                      <span className="warehouse-city">
+                        <MapPin size={14} /> {warehouse.city || "—"}
+                      </span>
+                    </td>
+                    <td>
+                      <span className="warehouse-count">
+                        {warehouse.productCount}
+                      </span>
+                    </td>
+                    <td>
+                      <strong>
+                        {Number(warehouse.totalStock).toLocaleString()}
+                      </strong>
+                    </td>
                     <td>
                       <div className="warehouse-actions">
-                        <button className="warehouse-view-btn" onClick={() => void openInventory(warehouse)} title="View inventory" aria-label={`View ${warehouse.name} inventory`}>
+                        <button
+                          className="warehouse-view-btn"
+                          onClick={() => void openInventory(warehouse)}
+                          title="View products"
+                        >
                           <Eye size={16} />
                         </button>
-                        <button className="warehouse-edit-btn" onClick={() => openEditForm(warehouse)} title="Edit warehouse" aria-label={`Edit ${warehouse.name}`}>
+                        <button
+                          className="warehouse-edit-btn"
+                          onClick={() => openEditForm(warehouse)}
+                          title="Edit warehouse"
+                        >
                           <Pencil size={16} />
                         </button>
-                        <button className="warehouse-delete-btn" onClick={() => void handleDelete(warehouse)} disabled={deletingId === warehouse.id} title="Delete warehouse" aria-label={`Delete ${warehouse.name}`}>
+                        <button
+                          className="warehouse-delete-btn"
+                          onClick={() => void handleDelete(warehouse)}
+                          disabled={deletingId === warehouse.id}
+                          title="Delete warehouse"
+                        >
                           <Trash2 size={16} />
                         </button>
                       </div>
@@ -463,8 +879,14 @@ export default function Warehouses() {
                   <td colSpan={6}>
                     <div className="warehouse-empty">
                       <Warehouse size={40} />
-                      <h3>{search ? "No warehouses found" : "No warehouses added yet"}</h3>
-                      <p>{search ? "Try another name, city or ID." : "Add your first warehouse to start organizing inventory."}</p>
+                      <h3>
+                        {search ? "No warehouses found" : "No warehouses added yet"}
+                      </h3>
+                      <p>
+                        {search
+                          ? "Try another name, city or ID."
+                          : "Add your first warehouse to organize inventory."}
+                      </p>
                     </div>
                   </td>
                 </tr>
@@ -474,31 +896,32 @@ export default function Warehouses() {
         </div>
       </section>
 
-      {inventoryLoading && (
-        <div className="warehouse-loading-overlay">
-          <div><RefreshCw size={22} className="warehouse-spin" /><p>Loading warehouse inventory...</p></div>
-        </div>
-      )}
-
-      {inventoryError && (
-        <div className="warehouse-toast-error">
-          <AlertCircle size={17} /> {inventoryError}
-          <button onClick={() => setInventoryError("")}><X size={16} /></button>
-        </div>
-      )}
-
+      {/* ADD / EDIT WAREHOUSE */}
       {showForm && (
-        <div className="warehouse-modal-overlay" onMouseDown={(event) => {
-          if (event.target === event.currentTarget) closeForm();
-        }}>
+        <div
+          className="warehouse-modal-overlay"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeForm();
+          }}
+        >
           <div className="warehouse-modal">
             <div className="warehouse-modal-header">
               <div>
-                <span className="warehouse-eyebrow">{editingId !== null ? "UPDATE LOCATION" : "NEW LOCATION"}</span>
-                <h2>{editingId !== null ? "Edit Warehouse" : "Add New Warehouse"}</h2>
-                <p>{editingId !== null ? "Update the warehouse details below." : "Enter the details of your new storage location."}</p>
+                <span className="warehouse-eyebrow">
+                  {editingId !== null ? "UPDATE LOCATION" : "NEW LOCATION"}
+                </span>
+                <h2>
+                  {editingId !== null ? "Edit Warehouse" : "Add New Warehouse"}
+                </h2>
+                <p>Enter your warehouse location details.</p>
               </div>
-              <button className="warehouse-modal-close" onClick={closeForm} disabled={saving} type="button" aria-label="Close">
+
+              <button
+                className="warehouse-modal-close"
+                onClick={closeForm}
+                disabled={saving}
+                type="button"
+              >
                 <X size={20} />
               </button>
             </div>
@@ -506,23 +929,69 @@ export default function Warehouses() {
             <form onSubmit={handleSubmit}>
               <div className="warehouse-form-group">
                 <label>Warehouse Name <span>*</span></label>
-                <input value={name} onChange={(event) => { setName(event.target.value); setFormError(""); }} placeholder="e.g. Central Warehouse" required autoFocus maxLength={100} />
+                <input
+                  value={name}
+                  onChange={(event) => {
+                    setName(event.target.value);
+                    setFormError("");
+                  }}
+                  placeholder="e.g. Central Warehouse"
+                  required
+                  maxLength={100}
+                />
               </div>
 
               <div className="warehouse-form-group">
                 <label>City <span>*</span></label>
-                <input value={city} onChange={(event) => { setCity(event.target.value); setFormError(""); }} placeholder="e.g. Ahmedabad" required maxLength={100} />
+                <input
+                  value={city}
+                  onChange={(event) => {
+                    setCity(event.target.value);
+                    setFormError("");
+                  }}
+                  placeholder="e.g. Ahmedabad"
+                  required
+                  maxLength={100}
+                />
               </div>
 
-              {formError && <div className="warehouse-form-error"><AlertTriangle size={16} />{formError}</div>}
+              {formError && (
+                <div className="warehouse-form-error">
+                  <AlertTriangle size={16} /> {formError}
+                </div>
+              )}
 
               <div className="warehouse-form-actions">
-                <button type="button" className="warehouse-cancel-btn" onClick={closeForm} disabled={saving}>Cancel</button>
-                <button type="submit" className="primary-btn" disabled={saving}>
-                  {saving ? "Saving..." : editingId !== null ? "Save Changes" : "Add Warehouse"}
+                <button
+                  type="button"
+                  className="warehouse-cancel-btn"
+                  onClick={closeForm}
+                  disabled={saving}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="primary-btn"
+                  disabled={saving}
+                >
+                  {saving
+                    ? "Saving..."
+                    : editingId !== null
+                      ? "Save Changes"
+                      : "Add Warehouse"}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {inventoryLoading && (
+        <div className="warehouse-loading-overlay">
+          <div>
+            <RefreshCw size={22} className="warehouse-spin" />
+            <p>Loading warehouse inventory...</p>
           </div>
         </div>
       )}

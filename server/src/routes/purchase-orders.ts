@@ -1,100 +1,131 @@
-
 import { Router, Request, Response } from "express";
-import prisma from "../lib/prisma";
+import pool from "../config/db";
+import {
+  Queryable,
+  addStock,
+  recordMovement,
+  syncProductStock,
+} from "../lib/stock";
 
 const router = Router();
 
 const validStatuses = ["Pending", "Ordered", "Received", "Cancelled"];
 
+// One row per purchase order, joined with its supplier, warehouse and first item.
+const ORDER_SELECT = `
+  SELECT
+    po.id,
+    po."orderNumber",
+    po."supplierId",
+    s.name AS "supplierName",
+    po."warehouseId",
+    w.name AS "warehouseName",
+    po.status::text AS status,
+    po."orderDate",
+    po."expectedDate",
+    po.notes,
+    po.total,
+    it."productId",
+    p.sku AS "productSku",
+    p.name AS "productName",
+    it.quantity,
+    it."unitPrice"
+  FROM "PurchaseOrder" po
+  INNER JOIN "Supplier" s ON s.id = po."supplierId"
+  INNER JOIN "Warehouse" w ON w.id = po."warehouseId"
+  LEFT JOIN LATERAL (
+    SELECT "productId", quantity, "unitPrice"
+    FROM "PurchaseOrderItem"
+    WHERE "purchaseOrderId" = po.id
+    ORDER BY id
+    LIMIT 1
+  ) it ON true
+  LEFT JOIN "Product" p ON p.id = it."productId"
+`;
+
+function toDateOnly(value: Date) {
+  return value.toISOString().slice(0, 10);
+}
+
+function formatOrder(row: any) {
+  return {
+    id: row.id,
+    orderNumber: row.orderNumber,
+    supplierId: row.supplierId,
+    supplier: row.supplierName,
+    supplierName: row.supplierName,
+    warehouseId: row.warehouseId,
+    warehouseName: row.warehouseName,
+    status: row.status,
+    orderDate: toDateOnly(row.orderDate),
+    expectedDate: row.expectedDate ? toDateOnly(row.expectedDate) : "",
+    notes: row.notes ?? "",
+    total: Number(row.total),
+    productId: row.productId ?? null,
+    productSku: row.productSku ?? "",
+    productName: row.productName ?? "",
+    quantity: row.quantity ?? 0,
+    unitPrice: row.unitPrice != null ? Number(row.unitPrice) : 0,
+  };
+}
+
+async function getOrder(db: Queryable, id: number) {
+  const result = await db.query(`${ORDER_SELECT} WHERE po.id = $1`, [id]);
+
+  return result.rows[0] ? formatOrder(result.rows[0]) : null;
+}
+
+// Returns an ISO string, null for an empty value, or undefined for an invalid date.
+function parseDate(value: unknown): string | null | undefined {
+  if (value === null || value === "") return null;
+
+  const date = new Date(String(value));
+
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
 // Add received stock and record its movement in the same transaction.
 async function receiveStock(
-  tx: any,
+  db: Queryable,
   productId: number,
   warehouseId: number,
   quantity: number
 ) {
-  await tx.stockItem.upsert({
-    where: {
-      productId_warehouseId: {
-        productId,
-        warehouseId,
-      },
-    },
-    create: {
-      productId,
-      warehouseId,
-      quantity,
-    },
-    update: {
-      quantity: {
-        increment: quantity,
-      },
-    },
-  });
+  await addStock(db, productId, warehouseId, quantity);
+  await recordMovement(db, productId, warehouseId, "IN", quantity);
+  await syncProductStock(db, productId);
+}
 
-  await tx.stockMovement.create({
-    data: {
-      productId,
-      warehouseId,
-      type: "IN",
-      quantity,
-    },
-  });
+function sendDatabaseError(
+  res: Response,
+  error: any,
+  label: string,
+  fallbackMessage: string
+) {
+  console.error(label, error);
 
-  const stockTotal = await tx.stockItem.aggregate({
-    where: { productId },
-    _sum: { quantity: true },
-  });
+  // 23505 = unique violation, 23503 = foreign key violation
+  if (error?.code === "23505") {
+    res.status(409).json({ message: "A purchase order with this order number already exists." });
+    return;
+  }
 
-  await tx.product.update({
-    where: { id: productId },
-    data: {
-      stock: stockTotal._sum.quantity ?? 0,
-    },
-  });
+  if (error?.code === "23503") {
+    res.status(409).json({ message: "A linked supplier, warehouse or product no longer exists." });
+    return;
+  }
+
+  res.status(500).json({ message: fallbackMessage });
 }
 
 // GET all purchase orders
 router.get("/", async (_req: Request, res: Response) => {
   try {
-    const orders = await prisma.purchaseOrder.findMany({
-      include: {
-        supplier: true,
-        warehouse: true,
-        items: {
-          include: { product: true },
-        },
-      },
-      orderBy: { createdAt: "desc" },
-    });
+    const result = await pool.query(
+      `${ORDER_SELECT} ORDER BY po."createdAt" DESC, po.id DESC`
+    );
 
-    const formattedOrders = orders.map((order) => {
-      const item = order.items[0];
-
-      return {
-        id: order.id,
-        orderNumber: order.orderNumber,
-        supplierId: order.supplierId,
-        supplier: order.supplier.name,
-        supplierName: order.supplier.name,
-        warehouseId: order.warehouseId,
-        warehouseName: order.warehouse.name,
-        status: order.status,
-        orderDate: order.orderDate.toISOString().slice(0, 10),
-        expectedDate: order.expectedDate
-          ? order.expectedDate.toISOString().slice(0, 10)
-          : "",
-        notes: order.notes ?? "",
-        total: Number(order.total),
-        productId: item?.productId ?? null,
-        productSku: item?.product.sku ?? "",
-        productName: item?.product.name ?? "",
-        quantity: item?.quantity ?? 0,
-        unitPrice: item ? Number(item.unitPrice) : 0,
-      };
-    });
-
-    res.json(formattedOrders);
+    res.json(result.rows.map(formatOrder));
   } catch (error) {
     console.error("Get purchase orders error:", error);
     res.status(500).json({ message: "Failed to fetch purchase orders." });
@@ -103,6 +134,8 @@ router.get("/", async (_req: Request, res: Response) => {
 
 // POST create purchase order
 router.post("/", async (req: Request, res: Response) => {
+  let client;
+
   try {
     const {
       orderNumber,
@@ -137,81 +170,102 @@ router.post("/", async (req: Request, res: Response) => {
       return;
     }
 
+    const orderDateIso = parseDate(orderDate ?? null);
+    const expectedDateIso = parseDate(expectedDate ?? null);
+
+    if (orderDateIso === undefined || expectedDateIso === undefined) {
+      res.status(400).json({ message: "Please provide valid order dates." });
+      return;
+    }
+
     const [product, supplier, warehouse] = await Promise.all([
-      prisma.product.findUnique({
-        where: { sku: String(productSku) },
-      }),
-      prisma.supplier.findUnique({
-        where: { id: Number(supplierId) },
-      }),
-      prisma.warehouse.findUnique({
-        where: { id: Number(warehouseId) },
-      }),
+      pool.query(`SELECT id FROM "Product" WHERE sku = $1`, [String(productSku)]),
+      pool.query(`SELECT id FROM "Supplier" WHERE id = $1`, [Number(supplierId)]),
+      pool.query(`SELECT id FROM "Warehouse" WHERE id = $1`, [Number(warehouseId)]),
     ]);
 
-    if (!product) {
+    if (product.rows.length === 0) {
       res.status(404).json({ message: "Product not found." });
       return;
     }
 
-    if (!supplier) {
+    if (supplier.rows.length === 0) {
       res.status(404).json({ message: "Supplier not found." });
       return;
     }
 
-    if (!warehouse) {
+    if (warehouse.rows.length === 0) {
       res.status(404).json({ message: "Warehouse not found." });
       return;
     }
 
-    const order = await prisma.$transaction(async (tx) => {
-      const createdOrder = await tx.purchaseOrder.create({
-        data: {
-          orderNumber: orderNumber || undefined,
-          supplierId: Number(supplierId),
-          warehouseId: Number(warehouseId),
-          status: selectedStatus,
-          orderDate: orderDate ? new Date(orderDate) : new Date(),
-          expectedDate: expectedDate ? new Date(expectedDate) : null,
-          notes: notes || null,
-          total: qty * price,
-          items: {
-            create: {
-              productId: product.id,
-              quantity: qty,
-              unitPrice: price,
-            },
-          },
-        },
-        include: {
-          supplier: true,
-          warehouse: true,
-          items: { include: { product: true } },
-        },
-      });
+    const productId: number = product.rows[0].id;
 
-      // If the order is created as Received, record its stock immediately.
-      if (selectedStatus === "Received") {
-        await receiveStock(
-          tx,
-          product.id,
-          Number(warehouseId),
-          qty
-        );
-      }
+    client = await pool.connect();
+    await client.query("BEGIN");
 
-      return createdOrder;
-    });
+    const created = await client.query(
+      `
+        INSERT INTO "PurchaseOrder"
+          ("orderNumber", "supplierId", "warehouseId", status, "orderDate",
+           "expectedDate", notes, total, "createdAt", "updatedAt")
+        VALUES
+          ($1, $2, $3, $4::"PurchaseOrderStatus",
+           COALESCE($5::timestamp, CURRENT_TIMESTAMP::timestamp),
+           $6::timestamp, $7, $8, NOW(), NOW())
+        RETURNING id
+      `,
+      [
+        typeof orderNumber === "string" && orderNumber.trim()
+          ? orderNumber.trim()
+          : null,
+        Number(supplierId),
+        Number(warehouseId),
+        selectedStatus,
+        orderDateIso,
+        expectedDateIso,
+        notes || null,
+        qty * price,
+      ]
+    );
 
-    res.status(201).json(order);
+    const orderId: number = created.rows[0].id;
+
+    await client.query(
+      `
+        INSERT INTO "PurchaseOrderItem"
+          ("purchaseOrderId", "productId", quantity, "unitPrice")
+        VALUES ($1, $2, $3, $4)
+      `,
+      [orderId, productId, qty, price]
+    );
+
+    // If the order is created as Received, record its stock immediately.
+    if (selectedStatus === "Received") {
+      await receiveStock(client, productId, Number(warehouseId), qty);
+    }
+
+    await client.query("COMMIT");
+
+    res.status(201).json(await getOrder(pool, orderId));
   } catch (error) {
-    console.error("Create purchase order error:", error);
-    res.status(500).json({ message: "Failed to create purchase order." });
+    if (client) await client.query("ROLLBACK").catch(() => undefined);
+
+    sendDatabaseError(
+      res,
+      error,
+      "Create purchase order error:",
+      "Failed to create purchase order."
+    );
+  } finally {
+    client?.release();
   }
 });
 
 // PUT update purchase order
 router.put("/:id", async (req: Request, res: Response) => {
+  let client;
+
   try {
     const id = Number(req.params.id);
 
@@ -220,12 +274,9 @@ router.put("/:id", async (req: Request, res: Response) => {
       return;
     }
 
-    const existingOrder = await prisma.purchaseOrder.findUnique({
-      where: { id },
-      include: { items: true },
-    });
+    const existing = await getOrder(pool, id);
 
-    if (!existingOrder) {
+    if (!existing) {
       res.status(404).json({ message: "Purchase order not found." });
       return;
     }
@@ -248,25 +299,17 @@ router.put("/:id", async (req: Request, res: Response) => {
       return;
     }
 
-    const currentItem = existingOrder.items[0];
-
     // A received order has already changed stock. Its stock details cannot
     // be changed or received again.
-    if (existingOrder.status === "Received") {
+    if (existing.status === "Received") {
       const stockDetailsChanged =
-        status !== undefined && status !== "Received" ||
-        warehouseId !== undefined &&
-          Number(warehouseId) !== existingOrder.warehouseId ||
-        quantity !== undefined &&
-          Number(quantity) !== currentItem?.quantity ||
-        productSku !== undefined &&
-          String(productSku) !==
-            (await prisma.product.findUnique({
-              where: { id: currentItem?.productId ?? -1 },
-              select: { sku: true },
-            }))?.sku ||
-        unitPrice !== undefined &&
-          Number(unitPrice) !== Number(currentItem?.unitPrice);
+        (status !== undefined && status !== "Received") ||
+        (warehouseId !== undefined &&
+          Number(warehouseId) !== existing.warehouseId) ||
+        (quantity !== undefined && Number(quantity) !== existing.quantity) ||
+        (productSku !== undefined &&
+          String(productSku) !== existing.productSku) ||
+        (unitPrice !== undefined && Number(unitPrice) !== existing.unitPrice);
 
       if (stockDetailsChanged) {
         res.status(400).json({
@@ -277,75 +320,73 @@ router.put("/:id", async (req: Request, res: Response) => {
       }
     }
 
-    const updateData: any = {};
+    const orderDateIso =
+      orderDate !== undefined ? parseDate(orderDate) : null;
+    const expectedDateIso =
+      expectedDate !== undefined ? parseDate(expectedDate) : null;
 
-    if (orderNumber !== undefined) {
-      updateData.orderNumber = orderNumber || null;
+    if (orderDateIso === undefined || expectedDateIso === undefined) {
+      res.status(400).json({ message: "Please provide valid order dates." });
+      return;
     }
 
     if (supplierId !== undefined) {
-      const supplier = await prisma.supplier.findUnique({
-        where: { id: Number(supplierId) },
-      });
+      const supplier = await pool.query(
+        `SELECT id FROM "Supplier" WHERE id = $1`,
+        [Number(supplierId)]
+      );
 
-      if (!supplier) {
+      if (supplier.rows.length === 0) {
         res.status(404).json({ message: "Supplier not found." });
         return;
       }
-
-      updateData.supplierId = Number(supplierId);
     }
 
     if (warehouseId !== undefined) {
-      const warehouse = await prisma.warehouse.findUnique({
-        where: { id: Number(warehouseId) },
-      });
+      const warehouse = await pool.query(
+        `SELECT id FROM "Warehouse" WHERE id = $1`,
+        [Number(warehouseId)]
+      );
 
-      if (!warehouse) {
+      if (warehouse.rows.length === 0) {
         res.status(404).json({ message: "Warehouse not found." });
         return;
       }
-
-      updateData.warehouseId = Number(warehouseId);
     }
 
-    if (status !== undefined) updateData.status = status;
-    if (orderDate !== undefined) updateData.orderDate = new Date(orderDate);
-
-    if (expectedDate !== undefined) {
-      updateData.expectedDate = expectedDate
-        ? new Date(expectedDate)
-        : null;
-    }
-
-    if (notes !== undefined) updateData.notes = notes || null;
-
-    let newTotal = Number(existingOrder.total);
-    let productIdToReceive = currentItem?.productId;
-    let quantityToReceive = currentItem?.quantity;
+    let productIdToReceive: number | null = existing.productId;
+    let quantityToReceive: number = existing.quantity;
+    let newItem: { productId: number; quantity: number; unitPrice: number } | null = null;
+    let newTotal: number | null = null;
 
     if (
       productSku !== undefined ||
       quantity !== undefined ||
       unitPrice !== undefined
     ) {
-      const product = productSku
-        ? await prisma.product.findUnique({
-            where: { sku: String(productSku) },
-          })
-        : currentItem
-          ? await prisma.product.findUnique({
-              where: { id: currentItem.productId },
-            })
-          : null;
+      let productRow: { id: number } | undefined;
 
-      if (!product) {
+      if (productSku) {
+        const found = await pool.query(
+          `SELECT id FROM "Product" WHERE sku = $1`,
+          [String(productSku)]
+        );
+        productRow = found.rows[0];
+      } else if (existing.productId) {
+        const found = await pool.query(
+          `SELECT id FROM "Product" WHERE id = $1`,
+          [existing.productId]
+        );
+        productRow = found.rows[0];
+      }
+
+      if (!productRow) {
         res.status(404).json({ message: "Product not found." });
         return;
       }
 
-      const qty = Number(quantity ?? currentItem?.quantity);
-      const price = Number(unitPrice ?? currentItem?.unitPrice);
+      const qty = Number(quantity ?? existing.quantity);
+      const price = Number(unitPrice ?? existing.unitPrice);
 
       if (
         !Number.isInteger(qty) ||
@@ -357,25 +398,23 @@ router.put("/:id", async (req: Request, res: Response) => {
         return;
       }
 
-      productIdToReceive = product.id;
+      productIdToReceive = productRow.id;
       quantityToReceive = qty;
       newTotal = qty * price;
 
-      updateData.items = {
-        deleteMany: {},
-        create: {
-          productId: product.id,
-          quantity: qty,
-          unitPrice: price,
-        },
-      };
+      const itemChanged =
+        productRow.id !== existing.productId ||
+        qty !== existing.quantity ||
+        price !== existing.unitPrice;
 
-      updateData.total = newTotal;
+      if (itemChanged) {
+        newItem = { productId: productRow.id, quantity: qty, unitPrice: price };
+      }
     }
 
     const willBeReceived =
-      existingOrder.status !== "Received" &&
-      (status ?? existingOrder.status) === "Received";
+      existing.status !== "Received" &&
+      (status ?? existing.status) === "Received";
 
     if (willBeReceived && (!productIdToReceive || !quantityToReceive)) {
       res.status(400).json({
@@ -384,34 +423,116 @@ router.put("/:id", async (req: Request, res: Response) => {
       return;
     }
 
-    const updatedOrder = await prisma.$transaction(async (tx) => {
-      const savedOrder = await tx.purchaseOrder.update({
-        where: { id },
-        data: updateData,
-        include: {
-          supplier: true,
-          warehouse: true,
-          items: { include: { product: true } },
-        },
+    // Build the UPDATE from only the fields that were sent.
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const setColumn = (column: string, value: unknown, cast = "") => {
+      values.push(value);
+      sets.push(`"${column}" = $${values.length}${cast}`);
+    };
+
+    if (orderNumber !== undefined) {
+      setColumn(
+        "orderNumber",
+        typeof orderNumber === "string" && orderNumber.trim()
+          ? orderNumber.trim()
+          : null
+      );
+    }
+
+    if (supplierId !== undefined) setColumn("supplierId", Number(supplierId));
+    if (warehouseId !== undefined) setColumn("warehouseId", Number(warehouseId));
+    if (status !== undefined) setColumn("status", status, `::"PurchaseOrderStatus"`);
+
+    // The order date cannot be empty, so an empty value leaves it unchanged.
+    if (orderDate !== undefined && orderDateIso !== null) {
+      setColumn("orderDate", orderDateIso, "::timestamp");
+    }
+
+    if (expectedDate !== undefined) {
+      setColumn("expectedDate", expectedDateIso, "::timestamp");
+    }
+
+    if (notes !== undefined) setColumn("notes", notes || null);
+    if (newTotal !== null) setColumn("total", newTotal);
+
+    sets.push(`"updatedAt" = NOW()`);
+    values.push(id);
+
+    client = await pool.connect();
+    await client.query("BEGIN");
+
+    // Lock the order and make sure nobody changed its status since we read it.
+    // This stops the same order from being received twice.
+    const locked = await client.query(
+      `SELECT status::text AS status FROM "PurchaseOrder" WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+
+    if (locked.rows.length === 0) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ message: "Purchase order not found." });
+      return;
+    }
+
+    if (locked.rows[0].status !== existing.status) {
+      await client.query("ROLLBACK");
+      res.status(409).json({
+        message: "This purchase order was changed by someone else. Please reload and try again.",
       });
+      return;
+    }
 
-      // Only a transition from a non-received status to Received adds stock.
-      if (willBeReceived) {
-        await receiveStock(
-          tx,
-          productIdToReceive!,
-          savedOrder.warehouseId,
-          quantityToReceive!
-        );
-      }
+    const saved = await client.query(
+      `
+        UPDATE "PurchaseOrder"
+        SET ${sets.join(", ")}
+        WHERE id = $${values.length}
+        RETURNING "warehouseId"
+      `,
+      values
+    );
 
-      return savedOrder;
-    });
+    if (newItem) {
+      await client.query(
+        `DELETE FROM "PurchaseOrderItem" WHERE "purchaseOrderId" = $1`,
+        [id]
+      );
 
-    res.json(updatedOrder);
+      await client.query(
+        `
+          INSERT INTO "PurchaseOrderItem"
+            ("purchaseOrderId", "productId", quantity, "unitPrice")
+          VALUES ($1, $2, $3, $4)
+        `,
+        [id, newItem.productId, newItem.quantity, newItem.unitPrice]
+      );
+    }
+
+    // Only a transition from a non-received status to Received adds stock.
+    if (willBeReceived) {
+      await receiveStock(
+        client,
+        productIdToReceive!,
+        saved.rows[0].warehouseId,
+        quantityToReceive
+      );
+    }
+
+    await client.query("COMMIT");
+
+    res.json(await getOrder(pool, id));
   } catch (error) {
-    console.error("Update purchase order error:", error);
-    res.status(500).json({ message: "Failed to update purchase order." });
+    if (client) await client.query("ROLLBACK").catch(() => undefined);
+
+    sendDatabaseError(
+      res,
+      error,
+      "Update purchase order error:",
+      "Failed to update purchase order."
+    );
+  } finally {
+    client?.release();
   }
 });
 
@@ -425,16 +546,17 @@ router.delete("/:id", async (req: Request, res: Response) => {
       return;
     }
 
-    const order = await prisma.purchaseOrder.findUnique({
-      where: { id },
-    });
+    const order = await pool.query(
+      `SELECT status::text AS status FROM "PurchaseOrder" WHERE id = $1`,
+      [id]
+    );
 
-    if (!order) {
+    if (order.rows.length === 0) {
       res.status(404).json({ message: "Purchase order not found." });
       return;
     }
 
-    if (order.status === "Received") {
+    if (order.rows[0].status === "Received") {
       res.status(400).json({
         message:
           "Received purchase orders cannot be deleted because their stock has already been recorded.",
@@ -442,9 +564,8 @@ router.delete("/:id", async (req: Request, res: Response) => {
       return;
     }
 
-    await prisma.purchaseOrder.delete({
-      where: { id },
-    });
+    // Its items are removed automatically (ON DELETE CASCADE).
+    await pool.query(`DELETE FROM "PurchaseOrder" WHERE id = $1`, [id]);
 
     res.json({ message: "Purchase order deleted successfully." });
   } catch (error) {

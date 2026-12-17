@@ -1,4 +1,3 @@
-
 import { useEffect, useMemo, useState } from "react";
 import {
   Plus,
@@ -29,6 +28,15 @@ type Warehouse = {
   id: number;
   name: string;
   city: string;
+};
+
+type StockItem = {
+  id: number;
+  productSku: string;
+  productName: string;
+  warehouseId: number;
+  warehouseName: string;
+  quantity: number;
 };
 
 type OrderItem = {
@@ -97,6 +105,7 @@ export default function SalesOrders() {
   const [orders, setOrders] = useState<SalesOrder[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
+  const [stockItems, setStockItems] = useState<StockItem[]>([]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
   const [showModal, setShowModal] = useState(false);
@@ -114,12 +123,17 @@ export default function SalesOrders() {
     setPageError("");
 
     try {
-      const [ordersResponse, productsResponse, warehousesResponse] =
-        await Promise.all([
-          fetch(`${API_URL}/sales-orders`),
-          fetch(`${API_URL}/products`),
-          fetch(`${API_URL}/warehouses`),
-        ]);
+      const [
+        ordersResponse,
+        productsResponse,
+        warehousesResponse,
+        stockResponse,
+      ] = await Promise.all([
+        fetch(`${API_URL}/sales-orders`),
+        fetch(`${API_URL}/products`),
+        fetch(`${API_URL}/warehouses`),
+        fetch(`${API_URL}/stock`),
+      ]);
 
       if (!ordersResponse.ok) {
         throw new Error("Could not load sales orders.");
@@ -130,21 +144,31 @@ export default function SalesOrders() {
       if (!warehousesResponse.ok) {
         throw new Error("Could not load warehouses.");
       }
+      if (!stockResponse.ok) {
+        throw new Error("Could not load warehouse stock.");
+      }
 
       const ordersData = await ordersResponse.json();
       const productsData = await productsResponse.json();
       const warehousesData = await warehousesResponse.json();
+      const stockData = await stockResponse.json();
 
       setOrders(Array.isArray(ordersData) ? ordersData : []);
+
       setProducts(
         Array.isArray(productsData)
           ? productsData
           : productsData.products || []
       );
+
       setWarehouses(
         Array.isArray(warehousesData)
           ? warehousesData
           : warehousesData.warehouses || []
+      );
+
+      setStockItems(
+        Array.isArray(stockData) ? stockData : stockData.stock || []
       );
     } catch (err) {
       setPageError(
@@ -190,6 +214,94 @@ export default function SalesOrders() {
     (order) => order.status === "Completed"
   ).length;
 
+  // Warehouse-specific stock calculation.
+  const getAvailableStock = (
+    productSku: string,
+    warehouseId: string | number
+  ) => {
+    if (!productSku || !warehouseId) return 0;
+
+    return stockItems
+      .filter(
+        (stock) =>
+          stock.productSku === productSku &&
+          Number(stock.warehouseId) === Number(warehouseId)
+      )
+      .reduce(
+        (total, stock) => total + Number(stock.quantity || 0),
+        0
+      );
+  };
+
+  // Combine repeated products before checking stock.
+  const stockIssues = useMemo(() => {
+    if (!form.warehouseId) return [];
+
+    const requestedBySku = new Map<string, number>();
+
+    formItems.forEach((item) => {
+      if (!item.productSku) return;
+
+      requestedBySku.set(
+        item.productSku,
+        (requestedBySku.get(item.productSku) || 0) +
+          Number(item.quantity || 0)
+      );
+    });
+
+    return Array.from(requestedBySku.entries())
+      .map(([sku, requested]) => {
+        const product = products.find((item) => item.sku === sku);
+
+        const available = getAvailableStock(
+          sku,
+          form.warehouseId
+        );
+
+        return {
+          sku,
+          productName: product?.name || sku,
+          requested,
+          available,
+          insufficient: requested > available,
+        };
+      })
+      .filter((issue) => issue.insufficient);
+  }, [formItems, form.warehouseId, products, stockItems]);
+
+  const validateOrderStock = (
+    items: { productSku: string; quantity: number }[]
+  ) => {
+    const requestedBySku = new Map<string, number>();
+
+    items.forEach((item) => {
+      requestedBySku.set(
+        item.productSku,
+        (requestedBySku.get(item.productSku) || 0) +
+          item.quantity
+      );
+    });
+
+    const problems: string[] = [];
+
+    requestedBySku.forEach((requested, sku) => {
+      const product = products.find((item) => item.sku === sku);
+
+      const available = getAvailableStock(
+        sku,
+        form.warehouseId
+      );
+
+      if (requested > available) {
+        problems.push(
+          `${product?.name || sku}: requested ${requested}, but only ${available} available in the selected warehouse.`
+        );
+      }
+    });
+
+    return problems;
+  };
+
   const openAddModal = () => {
     setEditingOrderId(null);
     setForm(emptyForm);
@@ -205,6 +317,7 @@ export default function SalesOrders() {
     }
 
     setEditingOrderId(order.id);
+
     setForm({
       customerName: order.customerName || "",
       customerEmail: order.customerEmail || "",
@@ -228,6 +341,7 @@ export default function SalesOrders() {
 
   const closeModal = () => {
     if (saving) return;
+
     setShowModal(false);
     setEditingOrderId(null);
     setForm(emptyForm);
@@ -266,7 +380,10 @@ export default function SalesOrders() {
   };
 
   const addItem = () => {
-    setFormItems((current) => [...current, createEmptyItem()]);
+    setFormItems((current) => [
+      ...current,
+      createEmptyItem(),
+    ]);
   };
 
   const removeItem = (index: number) => {
@@ -276,15 +393,17 @@ export default function SalesOrders() {
         : current.filter((_, itemIndex) => itemIndex !== index)
     );
   };
-
-  const calculatedTotal = formItems.reduce((sum, item) => {
+    const calculatedTotal = formItems.reduce((sum, item) => {
     return (
       sum +
-      Number(item.quantity || 0) * Number(item.unitPrice || 0)
+      Number(item.quantity || 0) *
+        Number(item.unitPrice || 0)
     );
   }, 0);
 
-  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (
+    event: React.FormEvent<HTMLFormElement>
+  ) => {
     event.preventDefault();
     setError("");
 
@@ -314,7 +433,19 @@ export default function SalesOrders() {
           item.unitPrice < 0
       )
     ) {
-      setError("Please select a product and enter a valid quantity and price for every item.");
+      setError(
+        "Please select a product and enter a valid quantity and price for every item."
+      );
+      return;
+    }
+
+    const stockValidationErrors =
+      validateOrderStock(preparedItems);
+
+    if (stockValidationErrors.length > 0) {
+      setError(
+        `Insufficient stock. ${stockValidationErrors.join(" ")}`
+      );
       return;
     }
 
@@ -329,7 +460,9 @@ export default function SalesOrders() {
           : `${API_URL}/sales-orders`,
         {
           method: isEditing ? "PUT" : "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify({
             customerName: form.customerName.trim(),
             customerEmail: form.customerEmail.trim(),
@@ -343,17 +476,22 @@ export default function SalesOrders() {
       const result = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error(result.message || "Could not save sales order.");
+        throw new Error(
+          result.message || "Could not save sales order."
+        );
       }
 
       setShowModal(false);
       setEditingOrderId(null);
       setForm(emptyForm);
       setFormItems([createEmptyItem()]);
+
       await loadData();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Could not save sales order."
+        err instanceof Error
+          ? err.message
+          : "Could not save sales order."
       );
     } finally {
       setSaving(false);
@@ -371,6 +509,49 @@ export default function SalesOrders() {
 
     if (!window.confirm(message)) return;
 
+    if (status === "Completed") {
+      const requestedItems = order.items.map((item) => ({
+        productSku: item.productSku,
+        quantity: Number(item.quantity),
+      }));
+
+      const requestedBySku = new Map<string, number>();
+
+      requestedItems.forEach((item) => {
+        requestedBySku.set(
+          item.productSku,
+          (requestedBySku.get(item.productSku) || 0) +
+            item.quantity
+        );
+      });
+
+      const stockProblems: string[] = [];
+
+      requestedBySku.forEach((requested, sku) => {
+        const available = getAvailableStock(
+          sku,
+          order.warehouseId
+        );
+
+        if (requested > available) {
+          const product = products.find(
+            (item) => item.sku === sku
+          );
+
+          stockProblems.push(
+            `${product?.name || sku}: ${requested} requested, ${available} available.`
+          );
+        }
+      });
+
+      if (stockProblems.length > 0) {
+        setPageError(
+          `Cannot complete this order because stock is insufficient. ${stockProblems.join(" ")}`
+        );
+        return;
+      }
+    }
+
     setProcessingId(order.id);
     setPageError("");
 
@@ -379,7 +560,9 @@ export default function SalesOrders() {
         `${API_URL}/sales-orders/${order.id}`,
         {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify({ status }),
         }
       );
@@ -387,13 +570,17 @@ export default function SalesOrders() {
       const result = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error(result.message || "Could not update order.");
+        throw new Error(
+          result.message || "Could not update order."
+        );
       }
 
       await loadData();
     } catch (err) {
       setPageError(
-        err instanceof Error ? err.message : "Could not update order."
+        err instanceof Error
+          ? err.message
+          : "Could not update order."
       );
     } finally {
       setProcessingId(null);
@@ -421,13 +608,17 @@ export default function SalesOrders() {
       const result = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error(result.message || "Could not delete order.");
+        throw new Error(
+          result.message || "Could not delete order."
+        );
       }
 
       await loadData();
     } catch (err) {
       setPageError(
-        err instanceof Error ? err.message : "Could not delete order."
+        err instanceof Error
+          ? err.message
+          : "Could not delete order."
       );
     } finally {
       setProcessingId(null);
@@ -435,8 +626,14 @@ export default function SalesOrders() {
   };
 
   const statusClass = (status: string) => {
-    if (status === "Completed") return "sales-status completed";
-    if (status === "Cancelled") return "sales-status cancelled";
+    if (status === "Completed") {
+      return "sales-status completed";
+    }
+
+    if (status === "Cancelled") {
+      return "sales-status cancelled";
+    }
+
     return "sales-status pending";
   };
 
@@ -444,12 +641,19 @@ export default function SalesOrders() {
     <div className="sales-page">
       <div className="sales-heading">
         <div>
-          <span className="sales-eyebrow">ORDER MANAGEMENT</span>
+          <span className="sales-eyebrow">
+            ORDER MANAGEMENT
+          </span>
           <h1>Sales Orders</h1>
-          <p>Manage customer orders and track your sales.</p>
+          <p>
+            Manage customer orders and track your sales.
+          </p>
         </div>
 
-        <button className="sales-primary-btn" onClick={openAddModal}>
+        <button
+          className="sales-primary-btn"
+          onClick={openAddModal}
+        >
           <Plus size={18} />
           Create Sales Order
         </button>
@@ -458,7 +662,11 @@ export default function SalesOrders() {
       {pageError && (
         <div className="sales-error-banner">
           {pageError}
-          <button onClick={() => setPageError("")} aria-label="Dismiss">
+
+          <button
+            onClick={() => setPageError("")}
+            aria-label="Dismiss"
+          >
             <X size={16} />
           </button>
         </div>
@@ -469,6 +677,7 @@ export default function SalesOrders() {
           <div className="sales-stat-icon purple">
             <ClipboardList size={21} />
           </div>
+
           <div>
             <span>Total Orders</span>
             <strong>{orders.length}</strong>
@@ -479,6 +688,7 @@ export default function SalesOrders() {
           <div className="sales-stat-icon orange">
             <CalendarDays size={21} />
           </div>
+
           <div>
             <span>Pending Orders</span>
             <strong>{pendingCount}</strong>
@@ -489,6 +699,7 @@ export default function SalesOrders() {
           <div className="sales-stat-icon green">
             <CheckCircle2 size={21} />
           </div>
+
           <div>
             <span>Completed Orders</span>
             <strong>{completedCount}</strong>
@@ -499,6 +710,7 @@ export default function SalesOrders() {
           <div className="sales-stat-icon blue">
             <ShoppingCart size={21} />
           </div>
+
           <div>
             <span>Completed Sales</span>
             <strong>{money(totalSales)}</strong>
@@ -509,9 +721,12 @@ export default function SalesOrders() {
       <div className="sales-toolbar">
         <div className="sales-search">
           <Search size={18} />
+
           <input
             value={search}
-            onChange={(event) => setSearch(event.target.value)}
+            onChange={(event) =>
+              setSearch(event.target.value)
+            }
             placeholder="Search order, customer or product..."
           />
         </div>
@@ -519,7 +734,9 @@ export default function SalesOrders() {
         <select
           className="sales-filter"
           value={statusFilter}
-          onChange={(event) => setStatusFilter(event.target.value)}
+          onChange={(event) =>
+            setStatusFilter(event.target.value)
+          }
         >
           <option value="All">All Statuses</option>
           <option value="Pending">Pending</option>
@@ -553,7 +770,9 @@ export default function SalesOrders() {
           <div className="sales-empty">
             <Package size={34} />
             <h3>No sales orders found</h3>
-            <p>Create an order or change your search filter.</p>
+            <p>
+              Create an order or change your search filter.
+            </p>
           </div>
         ) : (
           <div className="sales-table-scroll">
@@ -570,6 +789,7 @@ export default function SalesOrders() {
                   <th>ACTIONS</th>
                 </tr>
               </thead>
+
               <tbody>
                 {filteredOrders.map((order) => (
                   <tr key={order.id}>
@@ -578,31 +798,40 @@ export default function SalesOrders() {
                         {order.orderNumber}
                       </strong>
                     </td>
+
                     <td>
                       <div className="sales-customer">
                         <strong>{order.customerName}</strong>
-                        <span>{order.customerEmail || "No email"}</span>
+                        <span>
+                          {order.customerEmail || "No email"}
+                        </span>
                       </div>
                     </td>
+
                     <td>
                       {order.warehouse?.name ||
                         order.warehouseName ||
                         "—"}
                     </td>
+
                     <td>
                       <span className="sales-product-count">
                         {order.items?.length || 0} item(s)
                       </span>
                     </td>
+
                     <td>{formatDate(order.orderDate)}</td>
+
                     <td>
                       <strong>{money(order.total)}</strong>
                     </td>
+
                     <td>
                       <span className={statusClass(order.status)}>
                         {order.status}
                       </span>
                     </td>
+
                     <td>
                       {order.status === "Pending" ? (
                         <div className="sales-actions">
@@ -614,6 +843,7 @@ export default function SalesOrders() {
                           >
                             <Pencil size={16} />
                           </button>
+
                           <button
                             className="sales-icon-btn complete"
                             title="Complete order"
@@ -624,6 +854,7 @@ export default function SalesOrders() {
                           >
                             <CheckCircle2 size={16} />
                           </button>
+
                           <button
                             className="sales-icon-btn cancel"
                             title="Cancel order"
@@ -634,17 +865,22 @@ export default function SalesOrders() {
                           >
                             <XCircle size={16} />
                           </button>
+
                           <button
                             className="sales-icon-btn delete"
                             title="Delete order"
-                            onClick={() => void deleteOrder(order)}
+                            onClick={() =>
+                              void deleteOrder(order)
+                            }
                             disabled={processingId === order.id}
                           >
                             <Trash2 size={16} />
                           </button>
                         </div>
                       ) : (
-                        <span className="sales-processed">Processed</span>
+                        <span className="sales-processed">
+                          Processed
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -654,27 +890,38 @@ export default function SalesOrders() {
           </div>
         )}
       </div>
-
-      {showModal && (
-        <div className="sales-modal-overlay" onMouseDown={closeModal}>
+            {showModal && (
+        <div
+          className="sales-modal-overlay"
+          onMouseDown={closeModal}
+        >
           <div
             className="sales-modal"
-            onMouseDown={(event) => event.stopPropagation()}
+            onMouseDown={(event) =>
+              event.stopPropagation()
+            }
           >
             <div className="sales-modal-header">
               <div>
                 <span className="sales-eyebrow">
-                  {editingOrderId ? "UPDATE ORDER" : "NEW ORDER"}
+                  {editingOrderId
+                    ? "UPDATE ORDER"
+                    : "NEW ORDER"}
                 </span>
+
                 <h2>
-                  {editingOrderId ? "Edit Sales Order" : "Create Sales Order"}
+                  {editingOrderId
+                    ? "Edit Sales Order"
+                    : "Create Sales Order"}
                 </h2>
+
                 <p>
                   {editingOrderId
                     ? "Update customer details and products for this order."
                     : "Add customer details and products for this sale."}
                 </p>
               </div>
+
               <button
                 className="sales-modal-close"
                 onClick={closeModal}
@@ -687,11 +934,16 @@ export default function SalesOrders() {
 
             <form onSubmit={handleSubmit}>
               <div className="sales-modal-body">
-                {error && <div className="sales-form-error">{error}</div>}
+                {error && (
+                  <div className="sales-form-error">
+                    {error}
+                  </div>
+                )}
 
                 <div className="sales-form-grid">
                   <label className="sales-field">
                     <span>Customer Name *</span>
+
                     <input
                       value={form.customerName}
                       onChange={(event) =>
@@ -707,6 +959,7 @@ export default function SalesOrders() {
 
                   <label className="sales-field">
                     <span>Customer Email</span>
+
                     <input
                       type="email"
                       value={form.customerEmail}
@@ -722,6 +975,7 @@ export default function SalesOrders() {
 
                   <label className="sales-field sales-full-field">
                     <span>Warehouse *</span>
+
                     <select
                       value={form.warehouseId}
                       onChange={(event) =>
@@ -732,9 +986,15 @@ export default function SalesOrders() {
                       }
                       required
                     >
-                      <option value="">Select warehouse</option>
+                      <option value="">
+                        Select warehouse
+                      </option>
+
                       {warehouses.map((warehouse) => (
-                        <option key={warehouse.id} value={warehouse.id}>
+                        <option
+                          key={warehouse.id}
+                          value={warehouse.id}
+                        >
                           {warehouse.name} — {warehouse.city}
                         </option>
                       ))}
@@ -745,8 +1005,11 @@ export default function SalesOrders() {
                 <div className="sales-items-heading">
                   <div>
                     <h3>Order Products</h3>
-                    <p>Add the products included in this order.</p>
+                    <p>
+                      Add the products included in this order.
+                    </p>
                   </div>
+
                   <button
                     type="button"
                     className="sales-add-item-btn"
@@ -759,19 +1022,32 @@ export default function SalesOrders() {
 
                 <div className="sales-form-items">
                   {formItems.map((item, index) => (
-                    <div className="sales-form-item" key={index}>
+                    <div
+                      className="sales-form-item"
+                      key={index}
+                    >
                       <div className="sales-field sales-product-field">
                         <span>Product *</span>
+
                         <select
                           value={item.productSku}
                           onChange={(event) =>
-                            selectProduct(index, event.target.value)
+                            selectProduct(
+                              index,
+                              event.target.value
+                            )
                           }
                           required
                         >
-                          <option value="">Select product</option>
+                          <option value="">
+                            Select product
+                          </option>
+
                           {products.map((product) => (
-                            <option key={product.id} value={product.sku}>
+                            <option
+                              key={product.id}
+                              value={product.sku}
+                            >
                               {product.name} ({product.sku})
                             </option>
                           ))}
@@ -780,27 +1056,53 @@ export default function SalesOrders() {
 
                       <label className="sales-field">
                         <span>Quantity *</span>
+
                         <input
                           type="number"
                           min="1"
                           step="1"
                           value={item.quantity}
                           onChange={(event) =>
-                            updateItem(index, "quantity", event.target.value)
+                            updateItem(
+                              index,
+                              "quantity",
+                              event.target.value
+                            )
                           }
                           required
                         />
+
+                        {item.productSku &&
+                          form.warehouseId && (
+                            <small
+                              style={{
+                                color: "#64748b",
+                                marginTop: 4,
+                              }}
+                            >
+                              Available in selected warehouse:{" "}
+                              {getAvailableStock(
+                                item.productSku,
+                                form.warehouseId
+                              )}
+                            </small>
+                          )}
                       </label>
 
                       <label className="sales-field">
                         <span>Unit Price (₹) *</span>
+
                         <input
                           type="number"
                           min="0"
                           step="0.01"
                           value={item.unitPrice}
                           onChange={(event) =>
-                            updateItem(index, "unitPrice", event.target.value)
+                            updateItem(
+                              index,
+                              "unitPrice",
+                              event.target.value
+                            )
                           }
                           required
                         />
@@ -821,15 +1123,43 @@ export default function SalesOrders() {
 
                 <label className="sales-field sales-notes-field">
                   <span>Notes</span>
+
                   <textarea
                     rows={3}
                     value={form.notes}
                     onChange={(event) =>
-                      setForm({ ...form, notes: event.target.value })
+                      setForm({
+                        ...form,
+                        notes: event.target.value,
+                      })
                     }
                     placeholder="Optional order notes..."
                   />
                 </label>
+
+                {stockIssues.length > 0 && (
+                  <div
+                    className="sales-form-error"
+                    role="alert"
+                    style={{ marginTop: 16 }}
+                  >
+                    <strong>
+                      Insufficient warehouse stock.
+                    </strong>
+
+                    {stockIssues.map((issue) => (
+                      <div key={issue.sku}>
+                        {issue.productName}: {issue.requested}{" "}
+                        requested, only {issue.available} available.
+                      </div>
+                    ))}
+
+                    <div>
+                      This sales order cannot be placed until
+                      the quantities are corrected.
+                    </div>
+                  </div>
+                )}
 
                 <div className="sales-total-preview">
                   <span>Order Total</span>
@@ -846,10 +1176,13 @@ export default function SalesOrders() {
                 >
                   Cancel
                 </button>
+
                 <button
                   type="submit"
                   className="sales-primary-btn"
-                  disabled={saving}
+                  disabled={
+                    saving || stockIssues.length > 0
+                  }
                 >
                   {saving
                     ? "Saving..."

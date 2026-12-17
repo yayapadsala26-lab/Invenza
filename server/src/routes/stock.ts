@@ -1,48 +1,53 @@
-
 import { Router, Request, Response } from "express";
-import prisma from "../lib/prisma";
+import pool from "../config/db";
+import {
+  addStock,
+  recordMovement,
+  syncProductStock,
+  MovementType,
+} from "../lib/stock";
 
 const router = Router();
 
-type MovementType = "IN" | "OUT" | "ADJUST";
+// An error whose message is safe to show to the user (reported as HTTP 400).
+class StockError extends Error {}
 
-function getErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Something went wrong.";
+async function findProduct(sku: string) {
+  const result = await pool.query(
+    `SELECT id, sku, name FROM "Product" WHERE sku = $1`,
+    [sku]
+  );
+
+  return result.rows[0] as { id: number; sku: string; name: string } | undefined;
 }
 
-async function updateProductTotal(
-  tx:any,
-  productId: number
-) {
-  const total = await tx.stockItem.aggregate({
-    where: { productId },
-    _sum: { quantity: true },
-  });
+async function findWarehouse(id: number) {
+  const result = await pool.query(
+    `SELECT id, name FROM "Warehouse" WHERE id = $1`,
+    [id]
+  );
 
-  await tx.product.update({
-    where: { id: productId },
-    data: { stock: total._sum.quantity ?? 0 },
-  });
+  return result.rows[0] as { id: number; name: string } | undefined;
 }
 
 // Get current stock records
 router.get("/", async (_req: Request, res: Response) => {
   try {
-    const records = await prisma.stockItem.findMany({
-      include: { product: true, warehouse: true },
-      orderBy: { createdAt: "desc" },
-    });
+    const result = await pool.query(`
+      SELECT
+        si.id,
+        p.sku AS "productSku",
+        p.name AS "productName",
+        si."warehouseId",
+        w.name AS "warehouseName",
+        si.quantity
+      FROM "StockItem" si
+      INNER JOIN "Product" p ON p.id = si."productId"
+      INNER JOIN "Warehouse" w ON w.id = si."warehouseId"
+      ORDER BY si."createdAt" DESC, si.id DESC
+    `);
 
-    res.json(
-      records.map((item) => ({
-        id: item.id,
-        productSku: item.product.sku,
-        productName: item.product.name,
-        warehouseId: item.warehouseId,
-        warehouseName: item.warehouse.name,
-        quantity: item.quantity,
-      }))
-    );
+    res.json(result.rows);
   } catch (error) {
     console.error("Get stock error:", error);
     res.status(500).json({ message: "Failed to fetch stock records." });
@@ -52,26 +57,23 @@ router.get("/", async (_req: Request, res: Response) => {
 // Get stock movement history
 router.get("/movements", async (_req: Request, res: Response) => {
   try {
-    const movements = await prisma.stockMovement.findMany({
-      include: {
-        product: true,
-        warehouse: true,
-      },
-      orderBy: { date: "desc" },
-    });
+    const result = await pool.query(`
+      SELECT
+        sm.id,
+        p.sku AS "productSku",
+        p.name AS "productName",
+        sm."warehouseId",
+        w.name AS "warehouseName",
+        sm.type::text AS type,
+        sm.quantity,
+        sm.date
+      FROM "StockMovement" sm
+      INNER JOIN "Product" p ON p.id = sm."productId"
+      INNER JOIN "Warehouse" w ON w.id = sm."warehouseId"
+      ORDER BY sm.date DESC, sm.id DESC
+    `);
 
-    res.json(
-      movements.map((movement) => ({
-        id: movement.id,
-        productSku: movement.product.sku,
-        productName: movement.product.name,
-        warehouseId: movement.warehouseId,
-        warehouseName: movement.warehouse.name,
-        type: movement.type,
-        quantity: movement.quantity,
-        date: movement.date,
-      }))
-    );
+    res.json(result.rows);
   } catch (error) {
     console.error("Get stock movements error:", error);
     res.status(500).json({ message: "Failed to fetch movement history." });
@@ -80,6 +82,8 @@ router.get("/movements", async (_req: Request, res: Response) => {
 
 // Record a stock movement
 router.post("/movements", async (req: Request, res: Response) => {
+  let client;
+
   try {
     const { productSku, warehouseId, type, quantity } = req.body;
 
@@ -111,150 +115,119 @@ router.post("/movements", async (req: Request, res: Response) => {
       return;
     }
 
-    const product = await prisma.product.findUnique({
-      where: { sku: productSku },
-    });
+    const product = await findProduct(productSku);
 
     if (!product) {
       res.status(404).json({ message: "Product not found." });
       return;
     }
 
-    const warehouse = await prisma.warehouse.findUnique({
-      where: { id: parsedWarehouseId },
-    });
+    const warehouse = await findWarehouse(parsedWarehouseId);
 
     if (!warehouse) {
       res.status(404).json({ message: "Warehouse not found." });
       return;
     }
 
-    const movement = await prisma.$transaction(
-      async (tx) => {
-        const existing = await tx.stockItem.findUnique({
-          where: {
-            productId_warehouseId: {
-              productId: product.id,
-              warehouseId: parsedWarehouseId,
-            },
-          },
-        });
+    client = await pool.connect();
+    await client.query("BEGIN");
 
-        let movementQuantity = parsedQuantity;
-
-        if (type === "IN") {
-          await tx.stockItem.upsert({
-            where: {
-              productId_warehouseId: {
-                productId: product.id,
-                warehouseId: parsedWarehouseId,
-              },
-            },
-            create: {
-              productId: product.id,
-              warehouseId: parsedWarehouseId,
-              quantity: parsedQuantity,
-            },
-            update: {
-              quantity: { increment: parsedQuantity },
-            },
-          });
-        }
-
-        if (type === "OUT") {
-          if (!existing || existing.quantity < parsedQuantity) {
-            throw new Error("Not enough stock available in this warehouse.");
-          }
-
-          const result = await tx.stockItem.updateMany({
-            where: {
-              id: existing.id,
-              quantity: { gte: parsedQuantity },
-            },
-            data: {
-              quantity: { decrement: parsedQuantity },
-            },
-          });
-
-          if (result.count !== 1) {
-            throw new Error("Stock changed before this movement could be saved. Please try again.");
-          }
-        }
-
-        if (type === "ADJUST") {
-          const currentQuantity = existing?.quantity ?? 0;
-          movementQuantity = parsedQuantity - currentQuantity;
-
-          if (movementQuantity === 0) {
-            throw new Error("The counted quantity is already the same as the current stock.");
-          }
-
-          await tx.stockItem.upsert({
-            where: {
-              productId_warehouseId: {
-                productId: product.id,
-                warehouseId: parsedWarehouseId,
-              },
-            },
-            create: {
-              productId: product.id,
-              warehouseId: parsedWarehouseId,
-              quantity: parsedQuantity,
-            },
-            update: {
-              quantity: parsedQuantity,
-            },
-          });
-        }
-
-        const createdMovement = await tx.stockMovement.create({
-          data: {
-            productId: product.id,
-            warehouseId: parsedWarehouseId,
-            type: type as MovementType,
-            quantity: movementQuantity,
-          },
-          include: {
-            product: true,
-            warehouse: true,
-          },
-        });
-
-        await updateProductTotal(tx, product.id);
-
-        return createdMovement;
-      },
-      { isolationLevel: "Serializable" }
+    // Make sure the stock row exists, then lock it so two movements for the
+    // same product and warehouse cannot run at the same time.
+    await client.query(
+      `
+        INSERT INTO "StockItem"
+          ("productId", "warehouseId", quantity, "createdAt", "updatedAt")
+        VALUES ($1, $2, 0, NOW(), NOW())
+        ON CONFLICT ("productId", "warehouseId") DO NOTHING
+      `,
+      [product.id, parsedWarehouseId]
     );
+
+    const locked = await client.query(
+      `
+        SELECT id, quantity
+        FROM "StockItem"
+        WHERE "productId" = $1 AND "warehouseId" = $2
+        FOR UPDATE
+      `,
+      [product.id, parsedWarehouseId]
+    );
+
+    const item = locked.rows[0] as { id: number; quantity: number };
+
+    // Stock Out is stored as a positive quantity with type OUT.
+    // An adjustment is stored as the signed difference.
+    let movementQuantity = parsedQuantity;
+    let newQuantity = item.quantity;
+
+    if (type === "IN") {
+      newQuantity = item.quantity + parsedQuantity;
+    } else if (type === "OUT") {
+      if (item.quantity < parsedQuantity) {
+        throw new StockError("Not enough stock available in this warehouse.");
+      }
+
+      newQuantity = item.quantity - parsedQuantity;
+    } else {
+      movementQuantity = parsedQuantity - item.quantity;
+
+      if (movementQuantity === 0) {
+        throw new StockError(
+          "The counted quantity is already the same as the current stock."
+        );
+      }
+
+      newQuantity = parsedQuantity;
+    }
+
+    await client.query(
+      `UPDATE "StockItem" SET quantity = $1, "updatedAt" = NOW() WHERE id = $2`,
+      [newQuantity, item.id]
+    );
+
+    const movement = await recordMovement(
+      client,
+      product.id,
+      parsedWarehouseId,
+      type as MovementType,
+      movementQuantity
+    );
+
+    await syncProductStock(client, product.id);
+    await client.query("COMMIT");
 
     res.status(201).json({
       id: movement.id,
-      productSku: movement.product.sku,
-      productName: movement.product.name,
-      warehouseId: movement.warehouseId,
-      warehouseName: movement.warehouse.name,
-      type: movement.type,
-      quantity: movement.quantity,
+      productSku: product.sku,
+      productName: product.name,
+      warehouseId: parsedWarehouseId,
+      warehouseName: warehouse.name,
+      type,
+      quantity: movementQuantity,
       date: movement.date,
     });
   } catch (error) {
-    const message = getErrorMessage(error);
-    const status = [
-      "Not enough stock available in this warehouse.",
-      "Stock changed before this movement could be saved. Please try again.",
-      "The counted quantity is already the same as the current stock.",
-    ].includes(message)
-      ? 400
-      : 500;
+    if (client) await client.query("ROLLBACK").catch(() => undefined);
 
     console.error("Create stock movement error:", error);
-    res.status(status).json({ message });
+
+    if (error instanceof StockError) {
+      res.status(400).json({ message: error.message });
+      return;
+    }
+
+    res.status(500).json({ message: "Failed to record stock movement." });
+  } finally {
+    client?.release();
   }
 });
 
 // Keep the old add-stock endpoint working for legacy migration.
 // New stock entries are recorded as Stock In movements.
 router.post("/", async (req: Request, res: Response) => {
+  let client;
+
   try {
     const { productSku, warehouseId, quantity } = req.body;
     const parsedWarehouseId = Number(warehouseId);
@@ -275,69 +248,52 @@ router.post("/", async (req: Request, res: Response) => {
       return;
     }
 
-    const product = await prisma.product.findUnique({
-      where: { sku: productSku },
-    });
+    const product = await findProduct(productSku);
 
     if (!product) {
       res.status(404).json({ message: "Product not found." });
       return;
     }
 
-    const warehouse = await prisma.warehouse.findUnique({
-      where: { id: parsedWarehouseId },
-    });
+    const warehouse = await findWarehouse(parsedWarehouseId);
 
     if (!warehouse) {
       res.status(404).json({ message: "Warehouse not found." });
       return;
     }
 
-    const created = await prisma.$transaction(async (tx) => {
-      const item = await tx.stockItem.upsert({
-        where: {
-          productId_warehouseId: {
-            productId: product.id,
-            warehouseId: parsedWarehouseId,
-          },
-        },
-        create: {
-          productId: product.id,
-          warehouseId: parsedWarehouseId,
-          quantity: parsedQuantity,
-        },
-        update: {
-          quantity: { increment: parsedQuantity },
-        },
-        include: { product: true, warehouse: true },
-      });
+    client = await pool.connect();
+    await client.query("BEGIN");
 
-      if (parsedQuantity > 0) {
-        await tx.stockMovement.create({
-          data: {
-            productId: product.id,
-            warehouseId: parsedWarehouseId,
-            type: "IN",
-            quantity: parsedQuantity,
-          },
-        });
-      }
+    const item = await addStock(
+      client,
+      product.id,
+      parsedWarehouseId,
+      parsedQuantity
+    );
 
-      await updateProductTotal(tx, product.id);
-      return item;
-    });
+    if (parsedQuantity > 0) {
+      await recordMovement(client, product.id, parsedWarehouseId, "IN", parsedQuantity);
+    }
+
+    await syncProductStock(client, product.id);
+    await client.query("COMMIT");
 
     res.status(201).json({
-      id: created.id,
-      productSku: created.product.sku,
-      productName: created.product.name,
-      warehouseId: created.warehouseId,
-      warehouseName: created.warehouse.name,
-      quantity: created.quantity,
+      id: item.id,
+      productSku: product.sku,
+      productName: product.name,
+      warehouseId: parsedWarehouseId,
+      warehouseName: warehouse.name,
+      quantity: item.quantity,
     });
   } catch (error) {
+    if (client) await client.query("ROLLBACK").catch(() => undefined);
+
     console.error("Create stock error:", error);
     res.status(500).json({ message: "Failed to create stock record." });
+  } finally {
+    client?.release();
   }
 });
 

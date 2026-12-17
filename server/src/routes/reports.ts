@@ -1,6 +1,6 @@
 
 import { Router, Request, Response } from "express";
-import pool from "../lib/db";
+import pool from "../config/db";
 
 const router = Router();
 
@@ -8,9 +8,7 @@ const router = Router();
 function getMonth(req: Request): string | null | false {
   const month = req.query.month;
 
-  if (month === undefined) {
-    return null;
-  }
+  if (month === undefined) return null;
 
   if (
     typeof month !== "string" ||
@@ -26,25 +24,32 @@ function getMonth(req: Request): string | null | false {
 router.get("/stock-value", async (_req: Request, res: Response) => {
   try {
     const result = await pool.query(`
+      WITH warehouse_values AS (
+        SELECT
+          w."id" AS "warehouseId",
+          w."name" AS "warehouseName",
+          w."city",
+          COALESCE(SUM(si."quantity"), 0)::int AS "totalQuantity",
+          ROUND(
+            COALESCE(SUM(si."quantity" * p."price"), 0),
+            2
+          ) AS "totalStockValue",
+          COUNT(DISTINCT si."productId")::int AS "totalProducts"
+        FROM "Warehouse" w
+        LEFT JOIN "StockItem" si
+          ON si."warehouseId" = w."id"
+        LEFT JOIN "Product" p
+          ON p."id" = si."productId"
+        GROUP BY w."id", w."name", w."city"
+      )
       SELECT
-        w."id" AS "warehouseId",
-        w."name" AS "warehouseName",
-        w."city",
-        COALESCE(SUM(si."quantity"), 0)::int AS "totalQuantity",
+        *,
         ROUND(
-          COALESCE(
-            SUM(si."quantity" * p."price"),
-            0
-          ),
+          100.0 * "totalStockValue" /
+          NULLIF(SUM("totalStockValue") OVER (), 0),
           2
-        ) AS "totalStockValue",
-        COUNT(DISTINCT si."productId")::int AS "totalProducts"
-      FROM "Warehouse" w
-      LEFT JOIN "StockItem" si
-        ON si."warehouseId" = w."id"
-      LEFT JOIN "Product" p
-        ON p."id" = si."productId"
-      GROUP BY w."id", w."name", w."city"
+        ) AS "stockValuePercentage"
+      FROM warehouse_values
       ORDER BY "totalStockValue" DESC
     `);
 
@@ -76,32 +81,41 @@ router.get("/top-products", async (req: Request, res: Response) => {
 
     const result = await pool.query(
       `
-      SELECT
-        p."id" AS "productId",
-        p."sku",
-        p."name" AS "productName",
-        COALESCE(c."name", 'Uncategorized') AS "category",
-        SUM(soi."quantity")::int AS "unitsSold",
-        ROUND(
-          SUM(soi."quantity" * soi."unitPrice"),
-          2
-        ) AS "totalSales"
-      FROM "SalesOrderItem" soi
-      INNER JOIN "SalesOrder" so
-        ON so."id" = soi."salesOrderId"
-      INNER JOIN "Product" p
-        ON p."id" = soi."productId"
-      LEFT JOIN "Category" c
-        ON c."id" = p."categoryId"
-      WHERE so."status" = 'Completed'
-        AND (
-          $1::text IS NULL
-          OR (
-            so."orderDate" >= TO_DATE($1, 'YYYY-MM')
-            AND so."orderDate" < TO_DATE($1, 'YYYY-MM') + INTERVAL '1 month'
+      WITH product_sales AS (
+        SELECT
+          p."id" AS "productId",
+          p."sku",
+          p."name" AS "productName",
+          COALESCE(c."name", 'Uncategorized') AS "category",
+          SUM(soi."quantity")::int AS "unitsSold",
+          ROUND(SUM(soi."quantity" * soi."unitPrice"), 2) AS "totalSales"
+        FROM "SalesOrderItem" soi
+        INNER JOIN "SalesOrder" so
+          ON so."id" = soi."salesOrderId"
+        INNER JOIN "Product" p
+          ON p."id" = soi."productId"
+        LEFT JOIN "Category" c
+          ON c."id" = p."categoryId"
+        WHERE so."status" = 'Completed'
+          AND (
+            $1::text IS NULL
+            OR (
+              so."orderDate" >= TO_DATE($1, 'YYYY-MM')
+              AND so."orderDate" < TO_DATE($1, 'YYYY-MM') + INTERVAL '1 month'
+            )
           )
-        )
-      GROUP BY p."id", p."sku", p."name", c."name"
+        GROUP BY p."id", p."sku", p."name", c."name"
+      ),
+      ranked_products AS (
+        SELECT
+          *,
+          RANK() OVER (
+            ORDER BY "unitsSold" DESC
+          ) AS "salesRank"
+        FROM product_sales
+      )
+      SELECT *
+      FROM ranked_products
       ORDER BY "unitsSold" DESC, "totalSales" DESC
       LIMIT 10
       `,
@@ -182,30 +196,32 @@ router.get(
   async (_req: Request, res: Response) => {
     try {
       const result = await pool.query(`
+        WITH supplier_totals AS (
+          SELECT
+            s."id" AS "supplierId",
+            s."name" AS "supplierName",
+            s."email",
+            s."city",
+            COUNT(po."id")::int AS "totalOrders",
+            ROUND(COALESCE(SUM(po."total"), 0), 2) AS "totalPurchaseValue",
+            ROUND(COALESCE(AVG(po."total"), 0), 2) AS "averageOrderValue",
+            MAX(po."orderDate") AS "lastOrderDate"
+          FROM "Supplier" s
+          LEFT JOIN "PurchaseOrder" po
+            ON po."supplierId" = s."id"
+            AND po."status" <> 'Cancelled'
+          GROUP BY
+            s."id",
+            s."name",
+            s."email",
+            s."city"
+        )
         SELECT
-          s."id" AS "supplierId",
-          s."name" AS "supplierName",
-          s."email",
-          s."city",
-          COUNT(po."id")::int AS "totalOrders",
-          ROUND(
-            COALESCE(SUM(po."total"), 0),
-            2
-          ) AS "totalPurchaseValue",
-          ROUND(
-            COALESCE(AVG(po."total"), 0),
-            2
-          ) AS "averageOrderValue",
-          MAX(po."orderDate") AS "lastOrderDate"
-        FROM "Supplier" s
-        LEFT JOIN "PurchaseOrder" po
-          ON po."supplierId" = s."id"
-          AND po."status" <> 'Cancelled'
-        GROUP BY
-          s."id",
-          s."name",
-          s."email",
-          s."city"
+          *,
+          RANK() OVER (
+            ORDER BY "totalPurchaseValue" DESC
+          ) AS "supplierRank"
+        FROM supplier_totals
         ORDER BY "totalPurchaseValue" DESC
       `);
 
@@ -265,25 +281,42 @@ router.get(
                  TO_DATE($1, 'YYYY-MM')
             )
           GROUP BY DATE_TRUNC('month', "orderDate")
+        ),
+        monthly_comparison AS (
+          SELECT
+            COALESCE(mp.month, ms.month) AS month,
+            ROUND(COALESCE(mp.purchase_value, 0), 2) AS "totalPurchases",
+            ROUND(COALESCE(ms.sales_value, 0), 2) AS "totalSales",
+            ROUND(
+              COALESCE(ms.sales_value, 0) -
+              COALESCE(mp.purchase_value, 0),
+              2
+            ) AS "difference"
+          FROM monthly_purchases mp
+          FULL OUTER JOIN monthly_sales ms
+            ON mp.month = ms.month
         )
         SELECT
-          TO_CHAR(
-            COALESCE(mp.month, ms.month),
-            'YYYY-MM'
-          ) AS "month",
-          ROUND(COALESCE(mp.purchase_value, 0), 2)
-            AS "totalPurchases",
-          ROUND(COALESCE(ms.sales_value, 0), 2)
-            AS "totalSales",
+          TO_CHAR(month, 'YYYY-MM') AS "month",
+          "totalPurchases",
+          "totalSales",
+          "difference",
+          LAG("totalPurchases") OVER (
+            ORDER BY month
+          ) AS "previousMonthPurchases",
+          LAG("totalSales") OVER (
+            ORDER BY month
+          ) AS "previousMonthSales",
           ROUND(
-            COALESCE(ms.sales_value, 0) -
-            COALESCE(mp.purchase_value, 0),
+            "totalSales" - LAG("totalSales") OVER (ORDER BY month),
             2
-          ) AS "difference"
-        FROM monthly_purchases mp
-        FULL OUTER JOIN monthly_sales ms
-          ON mp.month = ms.month
-        ORDER BY COALESCE(mp.month, ms.month) DESC
+          ) AS "salesChangeFromPreviousMonth",
+          ROUND(
+            "totalPurchases" - LAG("totalPurchases") OVER (ORDER BY month),
+            2
+          ) AS "purchaseChangeFromPreviousMonth"
+        FROM monthly_comparison
+        ORDER BY month DESC
         `,
         [month]
       );
@@ -308,6 +341,26 @@ router.get(
 router.get("/low-stock", async (_req: Request, res: Response) => {
   try {
     const result = await pool.query(`
+      WITH ranked_supplier_prices AS (
+        SELECT
+          poi."productId",
+          s."id" AS "supplierId",
+          s."name" AS "supplierName",
+          poi."unitPrice" AS "cheapestPrice",
+          ROW_NUMBER() OVER (
+            PARTITION BY poi."productId"
+            ORDER BY
+              poi."unitPrice" ASC,
+              po."orderDate" DESC,
+              s."name" ASC
+          ) AS supplier_row
+        FROM "PurchaseOrderItem" poi
+        INNER JOIN "PurchaseOrder" po
+          ON po."id" = poi."purchaseOrderId"
+        INNER JOIN "Supplier" s
+          ON s."id" = po."supplierId"
+        WHERE po."status" = 'Received'
+      )
       SELECT
         p."id" AS "productId",
         p."sku",
@@ -322,21 +375,9 @@ router.get("/low-stock", async (_req: Request, res: Response) => {
       FROM "Product" p
       LEFT JOIN "Category" c
         ON c."id" = p."categoryId"
-      LEFT JOIN LATERAL (
-        SELECT
-          s."id" AS "supplierId",
-          s."name" AS "supplierName",
-          poi."unitPrice" AS "cheapestPrice"
-        FROM "PurchaseOrderItem" poi
-        INNER JOIN "PurchaseOrder" po
-          ON po."id" = poi."purchaseOrderId"
-        INNER JOIN "Supplier" s
-          ON s."id" = po."supplierId"
-        WHERE poi."productId" = p."id"
-          AND po."status" = 'Received'
-        ORDER BY poi."unitPrice" ASC
-        LIMIT 1
-      ) cheapest ON TRUE
+      LEFT JOIN ranked_supplier_prices cheapest
+        ON cheapest."productId" = p."id"
+        AND cheapest.supplier_row = 1
       WHERE p."stock" <= p."reorderLevel"
       ORDER BY p."stock" ASC
     `);

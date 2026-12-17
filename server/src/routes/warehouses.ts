@@ -1,6 +1,10 @@
 
 import { Router, Request, Response } from "express";
 import pool from "../config/db";
+import {
+  recordMovement,
+  syncProductStock,
+} from "../lib/stock";
 
 const router = Router();
 
@@ -23,7 +27,9 @@ router.get("/", async (_req: Request, res: Response) => {
     res.json(result.rows);
   } catch (error) {
     console.error("Get warehouses error:", error);
-    res.status(500).json({ message: "Failed to fetch warehouses." });
+    res.status(500).json({
+      message: "Failed to fetch warehouses.",
+    });
   }
 });
 
@@ -72,6 +78,7 @@ router.get("/:id/inventory", async (req: Request, res: Response) => {
     );
 
     const items = inventoryResult.rows;
+
     const totalStock = items.reduce(
       (total, item) => total + Number(item.quantity),
       0
@@ -85,7 +92,113 @@ router.get("/:id/inventory", async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Get warehouse inventory error:", error);
-    res.status(500).json({ message: "Failed to fetch warehouse inventory." });
+    res.status(500).json({
+      message: "Failed to fetch warehouse inventory.",
+    });
+  }
+});
+
+// ADD EXISTING PRODUCT TO WAREHOUSE
+router.post("/:id/products", async (req: Request, res: Response) => {
+  const warehouseId = Number(req.params.id);
+  const { productSku, quantity } = req.body;
+  const parsedQuantity = Number(quantity);
+
+  if (!Number.isInteger(warehouseId) || warehouseId <= 0) {
+    res.status(400).json({ message: "Invalid warehouse ID." });
+    return;
+  }
+
+  if (typeof productSku !== "string" || !productSku.trim()) {
+    res.status(400).json({ message: "Please select a valid product." });
+    return;
+  }
+
+  if (!Number.isInteger(parsedQuantity) || parsedQuantity <= 0) {
+    res.status(400).json({
+      message: "Quantity must be a whole number greater than zero.",
+    });
+    return;
+  }
+
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+
+    const warehouseResult = await client.query(
+      `SELECT id, name, city FROM "Warehouse" WHERE id = $1`,
+      [warehouseId]
+    );
+
+    if (warehouseResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ message: "Warehouse not found." });
+      return;
+    }
+
+    const productResult = await client.query(
+      `SELECT id, sku, name FROM "Product" WHERE sku = $1`,
+      [productSku.trim()]
+    );
+
+    if (productResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ message: "Product not found." });
+      return;
+    }
+
+    const product = productResult.rows[0];
+
+    const stockResult = await client.query(
+      `
+        INSERT INTO "StockItem"
+          ("productId", "warehouseId", quantity, "createdAt", "updatedAt")
+        VALUES ($1, $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ON CONFLICT ("productId", "warehouseId")
+        DO UPDATE SET
+          quantity = "StockItem".quantity + EXCLUDED.quantity,
+          "updatedAt" = CURRENT_TIMESTAMP
+        RETURNING id, quantity
+      `,
+      [product.id, warehouseId, parsedQuantity]
+    );
+
+    const movement = await recordMovement(
+      client,
+      product.id,
+      warehouseId,
+      "IN",
+      parsedQuantity
+    );
+
+    await syncProductStock(client, product.id);
+
+    await client.query("COMMIT");
+
+    res.status(201).json({
+      message: "Product added to warehouse successfully.",
+      productSku: product.sku,
+      productName: product.name,
+      warehouseId,
+      warehouseName: warehouseResult.rows[0].name,
+      quantity: Number(stockResult.rows[0].quantity),
+      addedQuantity: parsedQuantity,
+      movementId: movement.id,
+    });
+  } catch (error) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => undefined);
+    }
+
+    console.error("Add warehouse product error:", error);
+
+    res.status(500).json({
+      message: "Failed to add product to warehouse.",
+    });
+  } finally {
+    client?.release();
   }
 });
 
@@ -95,18 +208,23 @@ router.post("/", async (req: Request, res: Response) => {
     const { name, city } = req.body;
 
     if (typeof name !== "string" || !name.trim()) {
-      res.status(400).json({ message: "Warehouse name is required." });
+      res.status(400).json({
+        message: "Warehouse name is required.",
+      });
       return;
     }
 
     if (typeof city !== "string" || !city.trim()) {
-      res.status(400).json({ message: "Warehouse city is required." });
+      res.status(400).json({
+        message: "Warehouse city is required.",
+      });
       return;
     }
 
     const result = await pool.query(
       `
-        INSERT INTO "Warehouse" (name, city, "createdAt", "updatedAt")
+        INSERT INTO "Warehouse"
+          (name, city, "createdAt", "updatedAt")
         VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         RETURNING id, name, city
       `,
@@ -120,7 +238,9 @@ router.post("/", async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Create warehouse error:", error);
-    res.status(500).json({ message: "Failed to create warehouse." });
+    res.status(500).json({
+      message: "Failed to create warehouse.",
+    });
   }
 });
 
@@ -136,19 +256,26 @@ router.put("/:id", async (req: Request, res: Response) => {
     }
 
     if (typeof name !== "string" || !name.trim()) {
-      res.status(400).json({ message: "Warehouse name is required." });
+      res.status(400).json({
+        message: "Warehouse name is required.",
+      });
       return;
     }
 
     if (typeof city !== "string" || !city.trim()) {
-      res.status(400).json({ message: "Warehouse city is required." });
+      res.status(400).json({
+        message: "Warehouse city is required.",
+      });
       return;
     }
 
     const result = await pool.query(
       `
         UPDATE "Warehouse"
-        SET name = $1, city = $2, "updatedAt" = CURRENT_TIMESTAMP
+        SET
+          name = $1,
+          city = $2,
+          "updatedAt" = CURRENT_TIMESTAMP
         WHERE id = $3
         RETURNING id, name, city
       `,
@@ -156,14 +283,18 @@ router.put("/:id", async (req: Request, res: Response) => {
     );
 
     if (result.rows.length === 0) {
-      res.status(404).json({ message: "Warehouse not found." });
+      res.status(404).json({
+        message: "Warehouse not found.",
+      });
       return;
     }
 
     res.json(result.rows[0]);
   } catch (error) {
     console.error("Update warehouse error:", error);
-    res.status(500).json({ message: "Failed to update warehouse." });
+    res.status(500).json({
+      message: "Failed to update warehouse.",
+    });
   }
 });
 
@@ -189,7 +320,9 @@ router.delete("/:id", async (req: Request, res: Response) => {
 
     if (warehouse.rows.length === 0) {
       await client.query("ROLLBACK");
-      res.status(404).json({ message: "Warehouse not found." });
+      res.status(404).json({
+        message: "Warehouse not found.",
+      });
       return;
     }
 
@@ -220,15 +353,26 @@ router.delete("/:id", async (req: Request, res: Response) => {
       return;
     }
 
-    await client.query(`DELETE FROM "Warehouse" WHERE id = $1`, [id]);
+    await client.query(
+      `DELETE FROM "Warehouse" WHERE id = $1`,
+      [id]
+    );
+
     await client.query("COMMIT");
 
-    res.json({ message: "Warehouse deleted successfully." });
+    res.json({
+      message: "Warehouse deleted successfully.",
+    });
   } catch (error) {
-    if (client) await client.query("ROLLBACK").catch(() => undefined);
+    if (client) {
+      await client.query("ROLLBACK").catch(() => undefined);
+    }
 
     console.error("Delete warehouse error:", error);
-    res.status(500).json({ message: "Failed to delete warehouse." });
+
+    res.status(500).json({
+      message: "Failed to delete warehouse.",
+    });
   } finally {
     client?.release();
   }

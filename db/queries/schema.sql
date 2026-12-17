@@ -1,349 +1,182 @@
+-- ============================================================
+-- INVENZA - Inventory Management System
+-- PostgreSQL schema (plain SQL)
+--
+-- This replaces the old Prisma migrations. Table and column names are
+-- unchanged, so a database created by Prisma keeps working as it is.
+--
+-- Safe to run more than once: it only creates what is missing and never
+-- drops or changes existing data.
+-- ============================================================
 
--- ============================================
--- INVENZA - INVENTORY MANAGEMENT SYSTEM
--- Database: PostgreSQL
--- File: db/schema.sql
--- ============================================
+-- ---------- Enums ----------
 
--- Drop existing objects in dependency order
-DROP VIEW IF EXISTS v_low_stock CASCADE;
-DROP VIEW IF EXISTS v_stock_summary CASCADE;
+DO $$ BEGIN
+  CREATE TYPE "MovementType" AS ENUM ('IN', 'OUT', 'ADJUST');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
-DROP TABLE IF EXISTS stock_movements CASCADE;
-DROP TABLE IF EXISTS sales_order_items CASCADE;
-DROP TABLE IF EXISTS sales_orders CASCADE;
-DROP TABLE IF EXISTS purchase_order_items CASCADE;
-DROP TABLE IF EXISTS purchase_orders CASCADE;
-DROP TABLE IF EXISTS stock CASCADE;
-DROP TABLE IF EXISTS product_suppliers CASCADE;
-DROP TABLE IF EXISTS customers CASCADE;
-DROP TABLE IF EXISTS warehouses CASCADE;
-DROP TABLE IF EXISTS suppliers CASCADE;
-DROP TABLE IF EXISTS products CASCADE;
-DROP TABLE IF EXISTS categories CASCADE;
+DO $$ BEGIN
+  CREATE TYPE "PurchaseOrderStatus" AS ENUM ('Pending', 'Ordered', 'Received', 'Cancelled');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
--- ============================================
--- 1. CATEGORIES
--- ============================================
+DO $$ BEGIN
+  CREATE TYPE "SalesOrderStatus" AS ENUM ('Pending', 'Completed', 'Cancelled');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
-CREATE TABLE categories (
-    category_id SERIAL PRIMARY KEY,
-    name VARCHAR(100) NOT NULL UNIQUE,
-    description TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+-- ---------- Tables ----------
+-- Timestamps are stored as UTC.
+
+CREATE TABLE IF NOT EXISTS "Category" (
+  "id"          SERIAL        NOT NULL,
+  "name"        TEXT          NOT NULL,
+  "description" TEXT,
+  "createdAt"   TIMESTAMP(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt"   TIMESTAMP(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "Category_pkey" PRIMARY KEY ("id")
 );
 
--- ============================================
--- 2. PRODUCTS
--- ============================================
-
-CREATE TABLE products (
-    product_id SERIAL PRIMARY KEY,
-    sku VARCHAR(50) NOT NULL UNIQUE,
-    name VARCHAR(150) NOT NULL,
-    description TEXT,
-    category_id INTEGER NOT NULL,
-    unit_price NUMERIC(10,2) NOT NULL CHECK (unit_price > 0),
-    reorder_level INTEGER NOT NULL DEFAULT 10 CHECK (reorder_level >= 0),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    CONSTRAINT fk_product_category
-        FOREIGN KEY (category_id)
-        REFERENCES categories(category_id)
-        ON DELETE RESTRICT
+CREATE TABLE IF NOT EXISTS "Product" (
+  "id"           SERIAL         NOT NULL,
+  "sku"          TEXT           NOT NULL,
+  "name"         TEXT           NOT NULL,
+  "categoryId"   INTEGER,
+  "price"        DECIMAL(12,2)  NOT NULL,
+  "stock"        INTEGER        NOT NULL DEFAULT 0,
+  "reorderLevel" INTEGER        NOT NULL DEFAULT 0,
+  "createdAt"    TIMESTAMP(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt"    TIMESTAMP(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "Product_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "Product_categoryId_fkey" FOREIGN KEY ("categoryId")
+    REFERENCES "Category"("id") ON DELETE SET NULL ON UPDATE CASCADE
 );
 
--- ============================================
--- 3. SUPPLIERS
--- ============================================
-
-CREATE TABLE suppliers (
-    supplier_id SERIAL PRIMARY KEY,
-    name VARCHAR(150) NOT NULL,
-    contact_person VARCHAR(100),
-    email VARCHAR(150) UNIQUE,
-    phone VARCHAR(20),
-    city VARCHAR(100),
-    address TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+CREATE TABLE IF NOT EXISTS "Supplier" (
+  "id"        SERIAL        NOT NULL,
+  "name"      TEXT          NOT NULL,
+  "email"     TEXT,
+  "city"      TEXT,
+  "contact"   TEXT,
+  "createdAt" TIMESTAMP(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "Supplier_pkey" PRIMARY KEY ("id")
 );
 
--- ============================================
--- 4. PRODUCT SUPPLIERS
--- Many-to-many relationship
--- ============================================
-
-CREATE TABLE product_suppliers (
-    product_id INTEGER NOT NULL,
-    supplier_id INTEGER NOT NULL,
-    supplier_price NUMERIC(10,2) NOT NULL CHECK (supplier_price > 0),
-    lead_time_days INTEGER NOT NULL DEFAULT 7 CHECK (lead_time_days >= 0),
-
-    PRIMARY KEY (product_id, supplier_id),
-
-    FOREIGN KEY (product_id)
-        REFERENCES products(product_id)
-        ON DELETE CASCADE,
-
-    FOREIGN KEY (supplier_id)
-        REFERENCES suppliers(supplier_id)
-        ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS "Warehouse" (
+  "id"        SERIAL        NOT NULL,
+  "name"      TEXT          NOT NULL,
+  "city"      TEXT,
+  "createdAt" TIMESTAMP(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "Warehouse_pkey" PRIMARY KEY ("id")
 );
 
--- ============================================
--- 5. WAREHOUSES
--- ============================================
-
-CREATE TABLE warehouses (
-    warehouse_id SERIAL PRIMARY KEY,
-    name VARCHAR(150) NOT NULL UNIQUE,
-    city VARCHAR(100) NOT NULL,
-    address TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+CREATE TABLE IF NOT EXISTS "StockItem" (
+  "id"          SERIAL        NOT NULL,
+  "productId"   INTEGER       NOT NULL,
+  "warehouseId" INTEGER       NOT NULL,
+  "quantity"    INTEGER       NOT NULL DEFAULT 0,
+  "createdAt"   TIMESTAMP(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt"   TIMESTAMP(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "StockItem_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "StockItem_productId_fkey" FOREIGN KEY ("productId")
+    REFERENCES "Product"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT "StockItem_warehouseId_fkey" FOREIGN KEY ("warehouseId")
+    REFERENCES "Warehouse"("id") ON DELETE RESTRICT ON UPDATE CASCADE
 );
 
--- ============================================
--- 6. STOCK
--- Composite primary key
--- ============================================
-
-CREATE TABLE stock (
-    product_id INTEGER NOT NULL,
-    warehouse_id INTEGER NOT NULL,
-    quantity INTEGER NOT NULL DEFAULT 0 CHECK (quantity >= 0),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    PRIMARY KEY (product_id, warehouse_id),
-
-    FOREIGN KEY (product_id)
-        REFERENCES products(product_id)
-        ON DELETE CASCADE,
-
-    FOREIGN KEY (warehouse_id)
-        REFERENCES warehouses(warehouse_id)
-        ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS "StockMovement" (
+  "id"          SERIAL          NOT NULL,
+  "productId"   INTEGER         NOT NULL,
+  "warehouseId" INTEGER         NOT NULL,
+  "type"        "MovementType"  NOT NULL,
+  "quantity"    INTEGER         NOT NULL,
+  "date"        TIMESTAMP(3)    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "StockMovement_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "StockMovement_productId_fkey" FOREIGN KEY ("productId")
+    REFERENCES "Product"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT "StockMovement_warehouseId_fkey" FOREIGN KEY ("warehouseId")
+    REFERENCES "Warehouse"("id") ON DELETE RESTRICT ON UPDATE CASCADE
 );
 
--- ============================================
--- 7. CUSTOMERS
--- ============================================
-
-CREATE TABLE customers (
-    customer_id SERIAL PRIMARY KEY,
-    name VARCHAR(150) NOT NULL,
-    email VARCHAR(150) UNIQUE,
-    phone VARCHAR(20),
-    city VARCHAR(100),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+CREATE TABLE IF NOT EXISTS "PurchaseOrder" (
+  "id"           SERIAL                 NOT NULL,
+  "orderNumber"  TEXT,
+  "supplierId"   INTEGER                NOT NULL,
+  "warehouseId"  INTEGER                NOT NULL,
+  "status"       "PurchaseOrderStatus"  NOT NULL DEFAULT 'Pending',
+  "orderDate"    TIMESTAMP(3)           NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "expectedDate" TIMESTAMP(3),
+  "notes"        TEXT,
+  "total"        DECIMAL(12,2)          NOT NULL DEFAULT 0,
+  "createdAt"    TIMESTAMP(3)           NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt"    TIMESTAMP(3)           NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "PurchaseOrder_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "PurchaseOrder_supplierId_fkey" FOREIGN KEY ("supplierId")
+    REFERENCES "Supplier"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT "PurchaseOrder_warehouseId_fkey" FOREIGN KEY ("warehouseId")
+    REFERENCES "Warehouse"("id") ON DELETE RESTRICT ON UPDATE CASCADE
 );
 
--- ============================================
--- 8. PURCHASE ORDERS
--- ============================================
-
-CREATE TABLE purchase_orders (
-    purchase_order_id SERIAL PRIMARY KEY,
-    supplier_id INTEGER NOT NULL,
-    order_date TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    status VARCHAR(30) NOT NULL DEFAULT 'Pending'
-        CHECK (status IN ('Pending', 'Approved', 'Received', 'Cancelled')),
-    total_amount NUMERIC(12,2) NOT NULL DEFAULT 0
-        CHECK (total_amount >= 0),
-
-    FOREIGN KEY (supplier_id)
-        REFERENCES suppliers(supplier_id)
-        ON DELETE RESTRICT
+CREATE TABLE IF NOT EXISTS "PurchaseOrderItem" (
+  "id"              SERIAL         NOT NULL,
+  "purchaseOrderId" INTEGER        NOT NULL,
+  "productId"       INTEGER        NOT NULL,
+  "quantity"        INTEGER        NOT NULL,
+  "unitPrice"       DECIMAL(12,2)  NOT NULL,
+  CONSTRAINT "PurchaseOrderItem_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "PurchaseOrderItem_purchaseOrderId_fkey" FOREIGN KEY ("purchaseOrderId")
+    REFERENCES "PurchaseOrder"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT "PurchaseOrderItem_productId_fkey" FOREIGN KEY ("productId")
+    REFERENCES "Product"("id") ON DELETE RESTRICT ON UPDATE CASCADE
 );
 
--- ============================================
--- 9. PURCHASE ORDER ITEMS
--- ============================================
-
-CREATE TABLE purchase_order_items (
-    purchase_item_id SERIAL PRIMARY KEY,
-    purchase_order_id INTEGER NOT NULL,
-    product_id INTEGER NOT NULL,
-    quantity INTEGER NOT NULL CHECK (quantity > 0),
-    unit_cost NUMERIC(10,2) NOT NULL CHECK (unit_cost > 0),
-
-    FOREIGN KEY (purchase_order_id)
-        REFERENCES purchase_orders(purchase_order_id)
-        ON DELETE CASCADE,
-
-    FOREIGN KEY (product_id)
-        REFERENCES products(product_id)
-        ON DELETE RESTRICT
+CREATE TABLE IF NOT EXISTS "SalesOrder" (
+  "id"            SERIAL              NOT NULL,
+  "orderNumber"   TEXT                NOT NULL,
+  "customerName"  TEXT,
+  "customerEmail" TEXT,
+  "warehouseId"   INTEGER             NOT NULL,
+  "status"        "SalesOrderStatus"  NOT NULL DEFAULT 'Pending',
+  "orderDate"     TIMESTAMP(3)        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "notes"         TEXT,
+  "total"         DECIMAL(12,2)       NOT NULL DEFAULT 0,
+  "createdAt"     TIMESTAMP(3)        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt"     TIMESTAMP(3)        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "SalesOrder_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "SalesOrder_warehouseId_fkey" FOREIGN KEY ("warehouseId")
+    REFERENCES "Warehouse"("id") ON DELETE RESTRICT ON UPDATE CASCADE
 );
 
--- ============================================
--- 10. SALES ORDERS
--- ============================================
-
-CREATE TABLE sales_orders (
-    sales_order_id SERIAL PRIMARY KEY,
-    customer_id INTEGER NOT NULL,
-    warehouse_id INTEGER NOT NULL,
-    order_date TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    status VARCHAR(30) NOT NULL DEFAULT 'Completed'
-        CHECK (status IN ('Pending', 'Completed', 'Cancelled')),
-    total_amount NUMERIC(12,2) NOT NULL DEFAULT 0
-        CHECK (total_amount >= 0),
-
-    FOREIGN KEY (customer_id)
-        REFERENCES customers(customer_id)
-        ON DELETE RESTRICT,
-
-    FOREIGN KEY (warehouse_id)
-        REFERENCES warehouses(warehouse_id)
-        ON DELETE RESTRICT
+CREATE TABLE IF NOT EXISTS "SalesOrderItem" (
+  "id"           SERIAL         NOT NULL,
+  "salesOrderId" INTEGER        NOT NULL,
+  "productId"    INTEGER        NOT NULL,
+  "quantity"     INTEGER        NOT NULL,
+  "unitPrice"    DECIMAL(12,2)  NOT NULL,
+  CONSTRAINT "SalesOrderItem_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "SalesOrderItem_salesOrderId_fkey" FOREIGN KEY ("salesOrderId")
+    REFERENCES "SalesOrder"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT "SalesOrderItem_productId_fkey" FOREIGN KEY ("productId")
+    REFERENCES "Product"("id") ON DELETE RESTRICT ON UPDATE CASCADE
 );
 
--- ============================================
--- 11. SALES ORDER ITEMS
--- ============================================
+-- ---------- Unique indexes ----------
+-- The API relies on these for ON CONFLICT upserts and duplicate detection.
 
-CREATE TABLE sales_order_items (
-    sales_item_id SERIAL PRIMARY KEY,
-    sales_order_id INTEGER NOT NULL,
-    product_id INTEGER NOT NULL,
-    quantity INTEGER NOT NULL CHECK (quantity > 0),
-    unit_price NUMERIC(10,2) NOT NULL CHECK (unit_price > 0),
+CREATE UNIQUE INDEX IF NOT EXISTS "Category_name_key"
+  ON "Category"("name");
 
-    FOREIGN KEY (sales_order_id)
-        REFERENCES sales_orders(sales_order_id)
-        ON DELETE CASCADE,
+CREATE UNIQUE INDEX IF NOT EXISTS "Product_sku_key"
+  ON "Product"("sku");
 
-    FOREIGN KEY (product_id)
-        REFERENCES products(product_id)
-        ON DELETE RESTRICT
-);
+CREATE UNIQUE INDEX IF NOT EXISTS "StockItem_productId_warehouseId_key"
+  ON "StockItem"("productId", "warehouseId");
 
--- ============================================
--- 12. STOCK MOVEMENTS
--- ============================================
+CREATE UNIQUE INDEX IF NOT EXISTS "PurchaseOrder_orderNumber_key"
+  ON "PurchaseOrder"("orderNumber");
 
-CREATE TABLE stock_movements (
-    movement_id BIGSERIAL PRIMARY KEY,
-    product_id INTEGER NOT NULL,
-    warehouse_id INTEGER NOT NULL,
-
-    movement_type VARCHAR(20) NOT NULL
-        CHECK (movement_type IN ('IN', 'OUT', 'ADJUST')),
-
-    quantity_change INTEGER NOT NULL CHECK (quantity_change <> 0),
-
-    reference VARCHAR(150),
-    notes TEXT,
-
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    FOREIGN KEY (product_id)
-        REFERENCES products(product_id)
-        ON DELETE RESTRICT,
-
-    FOREIGN KEY (warehouse_id)
-        REFERENCES warehouses(warehouse_id)
-        ON DELETE RESTRICT,
-
-    CONSTRAINT valid_movement_direction CHECK (
-        (movement_type = 'IN' AND quantity_change > 0)
-        OR
-        (movement_type = 'OUT' AND quantity_change < 0)
-        OR
-        (movement_type = 'ADJUST')
-    )
-);
-
--- ============================================
--- 13. INDEXES
--- ============================================
-
-CREATE INDEX idx_products_category
-ON products(category_id);
-
-CREATE INDEX idx_products_name
-ON products(name);
-
-CREATE INDEX idx_products_sku
-ON products(sku);
-
-CREATE INDEX idx_suppliers_name
-ON suppliers(name);
-
-CREATE INDEX idx_stock_warehouse
-ON stock(warehouse_id);
-
-CREATE INDEX idx_stock_movements_product_date
-ON stock_movements(product_id, created_at);
-
-CREATE INDEX idx_stock_movements_warehouse
-ON stock_movements(warehouse_id);
-
-CREATE INDEX idx_purchase_orders_date
-ON purchase_orders(order_date);
-
-CREATE INDEX idx_sales_orders_date
-ON sales_orders(order_date);
-
-CREATE INDEX idx_sales_orders_customer
-ON sales_orders(customer_id);
-
--- ============================================
--- 14. STOCK SUMMARY VIEW
--- ============================================
-
-CREATE VIEW v_stock_summary AS
-SELECT
-    p.product_id,
-    p.sku,
-    p.name AS product_name,
-    c.name AS category_name,
-    w.warehouse_id,
-    w.name AS warehouse_name,
-    p.unit_price,
-    s.quantity,
-    (s.quantity * p.unit_price) AS stock_value,
-    p.reorder_level,
-
-    CASE
-        WHEN s.quantity = 0 THEN 'Out of stock'
-        WHEN s.quantity <= p.reorder_level THEN 'Low stock'
-        ELSE 'OK'
-    END AS stock_status
-
-FROM stock s
-INNER JOIN products p
-    ON s.product_id = p.product_id
-INNER JOIN categories c
-    ON p.category_id = c.category_id
-INNER JOIN warehouses w
-    ON s.warehouse_id = w.warehouse_id;
-
--- ============================================
--- 15. LOW STOCK VIEW
--- ============================================
-
-CREATE VIEW v_low_stock AS
-SELECT
-    p.product_id,
-    p.sku,
-    p.name AS product_name,
-    c.name AS category_name,
-    w.name AS warehouse_name,
-    s.quantity,
-    p.reorder_level
-
-FROM stock s
-INNER JOIN products p
-    ON s.product_id = p.product_id
-INNER JOIN categories c
-    ON p.category_id = c.category_id
-INNER JOIN warehouses w
-    ON s.warehouse_id = w.warehouse_id
-
-WHERE s.quantity <= p.reorder_level;
-
--- ============================================
--- SCHEMA CREATED SUCCESSFULLY
--- ============================================
+CREATE UNIQUE INDEX IF NOT EXISTS "SalesOrder_orderNumber_key"
+  ON "SalesOrder"("orderNumber");

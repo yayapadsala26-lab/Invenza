@@ -1,17 +1,18 @@
-
 import { Router } from "express";
-import prisma from "../lib/prisma";
+import pool from "../config/db";
 
 const router = Router();
+
+const SUPPLIER_COLUMNS = `id, name, email, city, contact, "createdAt", "updatedAt"`;
 
 // GET all suppliers
 router.get("/", async (_req, res) => {
   try {
-    const suppliers = await prisma.supplier.findMany({
-      orderBy: { createdAt: "desc" }
-    });
+    const result = await pool.query(
+      `SELECT ${SUPPLIER_COLUMNS} FROM "Supplier" ORDER BY "createdAt" DESC, id DESC`
+    );
 
-    res.json(suppliers);
+    res.json(result.rows);
   } catch (error) {
     console.error("Fetch suppliers error:", error);
     res.status(500).json({ message: "Failed to fetch suppliers." });
@@ -34,24 +35,26 @@ router.post("/", async (req, res) => {
 
     const cleanEmail = email.trim().toLowerCase();
 
-    const existing = await prisma.supplier.findFirst({
-      where: { email: { equals: cleanEmail, mode: "insensitive" } }
-    });
+    const existing = await pool.query(
+      `SELECT id FROM "Supplier" WHERE LOWER(email) = $1 LIMIT 1`,
+      [cleanEmail]
+    );
 
-    if (existing) {
+    if (existing.rows.length > 0) {
       res.status(409).json({ message: "A supplier with this email already exists." });
       return;
     }
 
-    const supplier = await prisma.supplier.create({
-      data: {
-        name: name.trim(),
-        email: cleanEmail,
-        city: city.trim()
-      }
-    });
+    const result = await pool.query(
+      `
+        INSERT INTO "Supplier" (name, email, city, "createdAt", "updatedAt")
+        VALUES ($1, $2, $3, NOW(), NOW())
+        RETURNING ${SUPPLIER_COLUMNS}
+      `,
+      [name.trim(), cleanEmail, city.trim()]
+    );
 
-    res.status(201).json(supplier);
+    res.status(201).json(result.rows[0]);
   } catch (error) {
     console.error("Create supplier error:", error);
     res.status(500).json({ message: "Failed to create supplier." });
@@ -80,31 +83,35 @@ router.put("/:id", async (req, res) => {
 
     const cleanEmail = email.trim().toLowerCase();
 
-    const existing = await prisma.supplier.findFirst({
-      where: {
-        email: { equals: cleanEmail, mode: "insensitive" },
-        NOT: { id }
-      }
-    });
+    const existing = await pool.query(
+      `SELECT id FROM "Supplier" WHERE LOWER(email) = $1 AND id <> $2 LIMIT 1`,
+      [cleanEmail, id]
+    );
 
-    if (existing) {
+    if (existing.rows.length > 0) {
       res.status(409).json({ message: "Another supplier already uses this email." });
       return;
     }
 
-    const supplier = await prisma.supplier.update({
-      where: { id },
-      data: {
-        name: name.trim(),
-        email: cleanEmail,
-        city: city.trim()
-      }
-    });
+    const result = await pool.query(
+      `
+        UPDATE "Supplier"
+        SET name = $1, email = $2, city = $3, "updatedAt" = NOW()
+        WHERE id = $4
+        RETURNING ${SUPPLIER_COLUMNS}
+      `,
+      [name.trim(), cleanEmail, city.trim(), id]
+    );
 
-    res.json(supplier);
+    if (result.rows.length === 0) {
+      res.status(404).json({ message: "Supplier not found." });
+      return;
+    }
+
+    res.json(result.rows[0]);
   } catch (error) {
     console.error("Update supplier error:", error);
-    res.status(500).json({ message: "Failed to update supplier. Check that it exists." });
+    res.status(500).json({ message: "Failed to update supplier." });
   }
 });
 
@@ -118,14 +125,29 @@ router.delete("/:id", async (req, res) => {
       return;
     }
 
-    await prisma.supplier.delete({ where: { id } });
+    const result = await pool.query(
+      `DELETE FROM "Supplier" WHERE id = $1 RETURNING id`,
+      [id]
+    );
+
+    if (result.rows.length === 0) {
+      res.status(404).json({ message: "Supplier not found." });
+      return;
+    }
 
     res.json({ message: "Supplier deleted successfully." });
-  } catch (error) {
+  } catch (error: any) {
     console.error("Delete supplier error:", error);
-    res.status(409).json({
-      message: "This supplier could not be deleted. It may be linked to a purchase order."
-    });
+
+    // 23503 = foreign key violation (the supplier has purchase orders)
+    if (error?.code === "23503") {
+      res.status(409).json({
+        message: "This supplier could not be deleted. It may be linked to a purchase order.",
+      });
+      return;
+    }
+
+    res.status(500).json({ message: "Failed to delete supplier." });
   }
 });
 

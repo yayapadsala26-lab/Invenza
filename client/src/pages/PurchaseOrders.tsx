@@ -120,9 +120,15 @@ const PurchaseOrders = () => {
         warehousesResponse.json(),
       ]);
 
-      setSuppliers(suppliersData);
-      setProducts(productsData);
-      setWarehouses(warehousesData);
+      setSuppliers(Array.isArray(suppliersData) ? suppliersData : []);
+setProducts(
+  Array.isArray(productsData)
+    ? productsData
+    : Array.isArray(productsData?.data)
+      ? productsData.data
+      : []
+);
+setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
 
       setOrders(
         ordersData.map((order: any) => ({

@@ -119,7 +119,17 @@ export default function Stock() {
         fetch(`${API_URL}/stock/movements`),
       ]);
 
-      const loadedProducts = await getResponse<Product[]>(productsResponse);
+      // Products API now supports pagination.
+      const productsData = await getResponse<
+        Product[] | { data: Product[] }
+      >(productsResponse);
+
+      const loadedProducts: Product[] = Array.isArray(productsData)
+        ? productsData
+        : Array.isArray(productsData?.data)
+          ? productsData.data
+          : [];
+
       const loadedWarehouses =
         await getResponse<WarehouseItem[]>(warehousesResponse);
 
@@ -178,7 +188,7 @@ export default function Stock() {
 
         localStorage.removeItem("invenza-stock");
 
-        // Refresh after migration so the history includes migrated entries.
+        // Refresh after migration.
         const [updatedStockResponse, updatedMovementsResponse] =
           await Promise.all([
             fetch(`${API_URL}/stock`),
@@ -191,9 +201,11 @@ export default function Stock() {
       }
 
       setProducts(loadedProducts);
-      setWarehouses(loadedWarehouses);
-      setStock(loadedStock);
-      setMovements(loadedMovements);
+      setWarehouses(
+        Array.isArray(loadedWarehouses) ? loadedWarehouses : []
+      );
+      setStock(Array.isArray(loadedStock) ? loadedStock : []);
+      setMovements(Array.isArray(loadedMovements) ? loadedMovements : []);
     } catch (err) {
       setPageError(
         err instanceof Error ? err.message : "Failed to load stock data."

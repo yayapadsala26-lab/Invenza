@@ -10,9 +10,12 @@ import {
   AlertTriangle,
   Boxes,
   ShoppingBag,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 
 interface Product {
+  id?: number;
   sku: string;
   name: string;
   category: string;
@@ -26,7 +29,29 @@ interface Category {
   description: string;
 }
 
+interface Pagination {
+  page: number;
+  pageSize: number;
+  totalItems: number;
+  totalPages: number;
+}
+
+interface ProductSummary {
+  totalProducts: number;
+  totalStock: number;
+  lowStock: number;
+  outOfStock: number;
+  totalValue: number;
+}
+
+interface ProductsResponse {
+  data: Product[];
+  pagination: Pagination;
+  summary: ProductSummary;
+}
+
 const API_URL = "http://localhost:5000/api/products";
+const PAGE_SIZE = 10;
 
 const DEFAULT_CATEGORIES: Category[] = [
   { id: -1, name: "Electronics", description: "Electronic devices and equipment" },
@@ -39,11 +64,30 @@ const DEFAULT_CATEGORIES: Category[] = [
   { id: -8, name: "Other", description: "Other products" },
 ];
 
+const EMPTY_SUMMARY: ProductSummary = {
+  totalProducts: 0,
+  totalStock: 0,
+  lowStock: 0,
+  outOfStock: 0,
+  totalValue: 0,
+};
+
 export default function Products() {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>(DEFAULT_CATEGORIES);
 
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+
+  const [pagination, setPagination] = useState<Pagination>({
+    page: 1,
+    pageSize: PAGE_SIZE,
+    totalItems: 0,
+    totalPages: 0,
+  });
+
+  const [summary, setSummary] = useState<ProductSummary>(EMPTY_SUMMARY);
+
   const [showForm, setShowForm] = useState(false);
   const [editingSku, setEditingSku] = useState<string | null>(null);
 
@@ -57,20 +101,34 @@ export default function Products() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
-  // Load products from PostgreSQL
+  // Load products using PostgreSQL search and pagination.
   const loadProducts = async () => {
     try {
       setLoading(true);
       setPageError("");
 
-      const response = await fetch(API_URL);
+      const params = new URLSearchParams({
+        search: search.trim(),
+        page: String(page),
+        pageSize: String(PAGE_SIZE),
+      });
+
+      const response = await fetch(`${API_URL}?${params.toString()}`);
 
       if (!response.ok) {
         throw new Error("Could not load products.");
       }
 
-      const data: Product[] = await response.json();
-      setProducts(data);
+      const result: ProductsResponse = await response.json();
+
+      setProducts(result.data);
+      setPagination(result.pagination);
+      setSummary(result.summary);
+
+      // Keep the displayed page in sync with the server.
+      if (result.pagination.page !== page) {
+        setPage(result.pagination.page);
+      }
     } catch (err) {
       console.error(err);
       setPageError(
@@ -83,31 +141,7 @@ export default function Products() {
 
   useEffect(() => {
     void loadProducts();
-  }, []);
-
-  const filteredProducts = products.filter((product) =>
-    `${product.sku} ${product.name} ${product.category}`
-      .toLowerCase()
-      .includes(search.toLowerCase())
-  );
-
-  const totalStock = products.reduce(
-    (total, product) => total + product.stock,
-    0
-  );
-
-  const lowStockProducts = products.filter(
-    (product) => product.stock > 0 && product.stock <= 10
-  ).length;
-
-  const outOfStockProducts = products.filter(
-    (product) => product.stock === 0
-  ).length;
-
-  const totalValue = products.reduce(
-    (total, product) => total + product.price * product.stock,
-    0
-  );
+  }, [search, page]);
 
   const generateSKU = () => {
     const highestNumber = products.reduce((highest, product) => {
@@ -161,7 +195,7 @@ export default function Products() {
     setError("");
   };
 
-  // Add or update product in PostgreSQL
+  // Add or update a product in PostgreSQL.
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError("");
@@ -216,9 +250,7 @@ export default function Products() {
       const sku = editingSku ?? generateSKU();
 
       const response = await fetch(
-        isEditing
-          ? `${API_URL}/${encodeURIComponent(sku)}`
-          : API_URL,
+        isEditing ? `${API_URL}/${encodeURIComponent(sku)}` : API_URL,
         {
           method: isEditing ? "PUT" : "POST",
           headers: {
@@ -240,8 +272,13 @@ export default function Products() {
         throw new Error(result.message || "Failed to save product.");
       }
 
-      await loadProducts();
+      // Show the first page after adding a product.
+      if (!isEditing) {
+        setPage(1);
+      }
+
       closeForm();
+      await loadProducts();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Something went wrong."
@@ -251,7 +288,7 @@ export default function Products() {
     }
   };
 
-  // Delete product from PostgreSQL
+  // Delete a product from PostgreSQL.
   const handleDelete = async (sku: string) => {
     const confirmed = window.confirm(
       "Are you sure you want to delete this product?"
@@ -293,6 +330,31 @@ export default function Products() {
     return <span className="product-stock available">In Stock</span>;
   };
 
+  const handleSearchChange = (value: string) => {
+    setSearch(value);
+    setPage(1);
+  };
+
+  const goToPreviousPage = () => {
+    setPage((current) => Math.max(1, current - 1));
+  };
+
+  const goToNextPage = () => {
+    setPage((current) =>
+      Math.min(pagination.totalPages, current + 1)
+    );
+  };
+
+  const firstItem =
+    pagination.totalItems === 0
+      ? 0
+      : (pagination.page - 1) * pagination.pageSize + 1;
+
+  const lastItem = Math.min(
+    pagination.page * pagination.pageSize,
+    pagination.totalItems
+  );
+
   return (
     <div className="products-page">
       <div className="page-heading">
@@ -314,7 +376,7 @@ export default function Products() {
           </div>
           <div>
             <p>Total Products</p>
-            <h2>{products.length}</h2>
+            <h2>{summary.totalProducts.toLocaleString("en-IN")}</h2>
           </div>
         </div>
 
@@ -324,7 +386,7 @@ export default function Products() {
           </div>
           <div>
             <p>Total Stock Units</p>
-            <h2>{totalStock.toLocaleString("en-IN")}</h2>
+            <h2>{summary.totalStock.toLocaleString("en-IN")}</h2>
           </div>
         </div>
 
@@ -334,7 +396,9 @@ export default function Products() {
           </div>
           <div>
             <p>Low / Out of Stock</p>
-            <h2>{lowStockProducts + outOfStockProducts}</h2>
+            <h2>
+              {(summary.lowStock + summary.outOfStock).toLocaleString("en-IN")}
+            </h2>
           </div>
         </div>
 
@@ -344,7 +408,7 @@ export default function Products() {
           </div>
           <div>
             <p>Inventory Value</p>
-            <h2>₹{totalValue.toLocaleString("en-IN")}</h2>
+            <h2>₹{summary.totalValue.toLocaleString("en-IN")}</h2>
           </div>
         </div>
       </div>
@@ -363,14 +427,15 @@ export default function Products() {
               type="text"
               placeholder="Search products..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => handleSearchChange(e.target.value)}
             />
 
             {search && (
               <button
                 className="product-clear-search"
-                onClick={() => setSearch("")}
+                onClick={() => handleSearchChange("")}
                 aria-label="Clear search"
+                type="button"
               >
                 <X size={16} />
               </button>
@@ -403,8 +468,8 @@ export default function Products() {
                     </div>
                   </td>
                 </tr>
-              ) : filteredProducts.length > 0 ? (
-                filteredProducts.map((product) => (
+              ) : products.length > 0 ? (
+                products.map((product) => (
                   <tr key={product.sku}>
                     <td className="product-sku">{product.sku}</td>
 
@@ -476,6 +541,62 @@ export default function Products() {
             </tbody>
           </table>
         </div>
+
+        <div
+          className="product-pagination"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            flexWrap: "wrap",
+            padding: "18px 20px",
+            borderTop: "1px solid var(--border-color, #eeeeee)",
+          }}
+        >
+          <p style={{ margin: 0 }}>
+            Showing {firstItem}–{lastItem} of{" "}
+            {pagination.totalItems} products
+          </p>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "10px",
+            }}
+          >
+            <button
+              type="button"
+              className="product-edit-btn"
+              onClick={goToPreviousPage}
+              disabled={page <= 1 || loading}
+              aria-label="Previous page"
+              title="Previous page"
+            >
+              <ChevronLeft size={18} />
+            </button>
+
+            <span>
+              Page {pagination.totalItems === 0 ? 0 : pagination.page} of{" "}
+              {pagination.totalPages}
+            </span>
+
+            <button
+              type="button"
+              className="product-edit-btn"
+              onClick={goToNextPage}
+              disabled={
+                page >= pagination.totalPages || loading ||
+                pagination.totalPages === 0
+              }
+              aria-label="Next page"
+              title="Next page"
+            >
+              <ChevronRight size={18} />
+            </button>
+          </div>
+        </div>
       </section>
 
       {showForm && (
@@ -510,7 +631,9 @@ export default function Products() {
 
             <form onSubmit={handleSubmit}>
               <div className="product-form-group">
-                <label>Product Name <span>*</span></label>
+                <label>
+                  Product Name <span>*</span>
+                </label>
                 <input
                   type="text"
                   placeholder="e.g. Wireless Mouse"
@@ -525,7 +648,9 @@ export default function Products() {
               </div>
 
               <div className="product-form-group">
-                <label>Category <span>*</span></label>
+                <label>
+                  Category <span>*</span>
+                </label>
 
                 <select
                   value={category}
@@ -551,7 +676,9 @@ export default function Products() {
 
               <div className="product-form-row">
                 <div className="product-form-group">
-                  <label>Price (₹) <span>*</span></label>
+                  <label>
+                    Price (₹) <span>*</span>
+                  </label>
                   <input
                     type="number"
                     min="0"
@@ -567,7 +694,9 @@ export default function Products() {
                 </div>
 
                 <div className="product-form-group">
-                  <label>Stock Quantity <span>*</span></label>
+                  <label>
+                    Stock Quantity <span>*</span>
+                  </label>
                   <input
                     type="number"
                     min="0"

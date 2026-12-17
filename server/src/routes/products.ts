@@ -1,37 +1,122 @@
 
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import pool from "../config/db";
+
+import type {
+  ProductListRow,
+  ProductSummaryRow,
+  ProductMutationRow,
+  ProductInput,
+  ProductDependencyRow,
+} from "../shared-types";
 
 const router = Router();
 
-// GET all products with their combined stock across every warehouse.
-router.get("/", async (_req, res) => {
+// GET PRODUCTS WITH SEARCH, PAGINATION AND STATISTICS
+router.get("/", async (req: Request, res: Response) => {
   try {
-    const result = await pool.query(`
+    const search = String(req.query.search ?? "").trim();
+
+    const requestedPage = Math.max(
+      1,
+      Number.parseInt(String(req.query.page ?? "1"), 10) || 1
+    );
+
+    const pageSize = Math.min(
+      100,
+      Math.max(
+        1,
+        Number.parseInt(String(req.query.pageSize ?? "10"), 10) || 10
+      )
+    );
+
+    const searchValue = `%${search}%`;
+
+    const countResult = await pool.query<{ total: number }>(
+      `
+        SELECT COUNT(*)::int AS total
+        FROM "Product" p
+        LEFT JOIN "Category" c
+          ON c.id = p."categoryId"
+        WHERE
+          p.sku ILIKE $1
+          OR p.name ILIKE $1
+          OR COALESCE(c.name, 'Other') ILIKE $1
+      `,
+      [searchValue]
+    );
+
+    const totalItems = Number(countResult.rows[0].total);
+    const totalPages = Math.ceil(totalItems / pageSize);
+
+    const page =
+      totalPages === 0 ? 1 : Math.min(requestedPage, totalPages);
+
+    const offset = (page - 1) * pageSize;
+
+    const result = await pool.query<ProductListRow>(
+      `
+        SELECT
+          p.id,
+          p.sku,
+          p.name,
+          COALESCE(c.name, 'Other') AS category,
+          p.price,
+          COALESCE(p."panelStock", 0)::int AS stock
+        FROM "Product" p
+        LEFT JOIN "Category" c
+          ON c.id = p."categoryId"
+        WHERE
+          p.sku ILIKE $1
+          OR p.name ILIKE $1
+          OR COALESCE(c.name, 'Other') ILIKE $1
+        ORDER BY p."createdAt" DESC
+        LIMIT $2 OFFSET $3
+      `,
+      [searchValue, pageSize, offset]
+    );
+
+    const summaryResult = await pool.query<ProductSummaryRow>(`
       SELECT
-        p.id,
-        p.sku,
-        p.name,
-        COALESCE(c.name, 'Other') AS category,
-        p.price,
-        COALESCE(SUM(si.quantity), 0)::int AS stock
-      FROM "Product" p
-      LEFT JOIN "Category" c
-        ON c.id = p."categoryId"
-      LEFT JOIN "StockItem" si
-        ON si."productId" = p.id
-      GROUP BY p.id, p.sku, p.name, c.name, p.price, p."createdAt"
-      ORDER BY p."createdAt" DESC
+        COUNT(*)::int AS total_products,
+        COALESCE(SUM(COALESCE("panelStock", 0)), 0)::int AS total_stock,
+        COUNT(*) FILTER (
+          WHERE COALESCE("panelStock", 0) > 0
+            AND COALESCE("panelStock", 0) <= 10
+        )::int AS low_stock,
+        COUNT(*) FILTER (
+          WHERE COALESCE("panelStock", 0) = 0
+        )::int AS out_of_stock,
+        COALESCE(
+          SUM(price * COALESCE("panelStock", 0)),
+          0
+        )::numeric AS total_value
+      FROM "Product"
     `);
 
-    res.json(
-      result.rows.map((product) => ({
+    const summary = summaryResult.rows[0];
+
+    res.json({
+      data: result.rows.map((product) => ({
         ...product,
         price: Number(product.price),
         stock: Number(product.stock),
-      }))
-    );
-  } catch (error) {
+      })),
+      pagination: {
+        page,
+        pageSize,
+        totalItems,
+        totalPages,
+      },
+      summary: {
+        totalProducts: Number(summary.total_products),
+        totalStock: Number(summary.total_stock),
+        lowStock: Number(summary.low_stock),
+        outOfStock: Number(summary.out_of_stock),
+        totalValue: Number(summary.total_value),
+      },
+    });
+  } catch (error: unknown) {
     console.error("Fetch products error:", error);
     res.status(500).json({
       message: "Failed to fetch products.",
@@ -39,21 +124,32 @@ router.get("/", async (_req, res) => {
   }
 });
 
-// ADD a new product.
-router.post("/", async (req, res) => {
-  const { sku, name, category, price } = req.body;
+// ADD PRODUCT
+router.post("/", async (req: Request, res: Response) => {
+  const { sku, name, category, price, stock = 0 } =
+    req.body as ProductInput;
+
+  const openingStock = Number(stock);
+  const numericPrice = Number(price);
 
   if (
-    typeof sku !== "string" || !sku.trim() ||
-    typeof name !== "string" || !name.trim() ||
-    typeof category !== "string" || !category.trim() ||
-    !Number.isFinite(Number(price)) ||
-    Number(price) < 0
+    typeof sku !== "string" ||
+    !sku.trim() ||
+    typeof name !== "string" ||
+    !name.trim() ||
+    typeof category !== "string" ||
+    !category.trim() ||
+    price === undefined ||
+    price === null ||
+    price === "" ||
+    !Number.isFinite(numericPrice) ||
+    numericPrice < 0 ||
+    !Number.isInteger(openingStock) ||
+    openingStock < 0
   ) {
-    res.status(400).json({
-      message: "Please provide valid product details.",
+    return res.status(400).json({
+      message: "Please provide valid product details and stock.",
     });
-    return;
   }
 
   const client = await pool.connect();
@@ -61,9 +157,10 @@ router.post("/", async (req, res) => {
   try {
     await client.query("BEGIN");
 
-    const categoryResult = await client.query(
+    const categoryResult = await client.query<{ id: number }>(
       `
-        INSERT INTO "Category" (name, description, "createdAt", "updatedAt")
+        INSERT INTO "Category"
+          (name, description, "createdAt", "updatedAt")
         VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT (name)
         DO UPDATE SET name = EXCLUDED.name
@@ -72,34 +169,49 @@ router.post("/", async (req, res) => {
       [category.trim(), ""]
     );
 
-    const categoryId = categoryResult.rows[0].id;
-
-    const productResult = await client.query(
+    const productResult = await client.query<ProductMutationRow>(
       `
         INSERT INTO "Product"
-          (sku, name, "categoryId", price, stock, "createdAt", "updatedAt")
-        VALUES ($1, $2, $3, $4, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-        RETURNING id, sku, name, price
+          (sku, name, "categoryId", price, stock, "panelStock",
+           "createdAt", "updatedAt")
+        VALUES ($1, $2, $3, $4, 0, $5,
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        RETURNING id, sku, name, price, "panelStock"
       `,
-      [sku.trim(), name.trim(), categoryId, Number(price)]
+      [
+        sku.trim(),
+        name.trim(),
+        categoryResult.rows[0].id,
+        numericPrice,
+        openingStock,
+      ]
     );
 
     await client.query("COMMIT");
 
+    const product = productResult.rows[0];
+
     res.status(201).json({
-      ...productResult.rows[0],
+      id: product.id,
+      sku: product.sku,
+      name: product.name,
       category: category.trim(),
-      price: Number(productResult.rows[0].price),
-      stock: 0,
+      price: Number(product.price),
+      stock: Number(product.panelStock),
     });
-  } catch (error) {
+  } catch (error: unknown) {
     await client.query("ROLLBACK");
+
     console.error("Create product error:", error);
 
     const message =
-      error instanceof Error && error.message.includes("unique")
+      error instanceof Error &&
+      (error.message.toLowerCase().includes("unique") ||
+        error.message.includes("duplicate key"))
         ? "This product SKU or name already exists."
-        : "Failed to create product. Please check the product details.";
+        : error instanceof Error
+          ? error.message
+          : "Failed to create product.";
 
     res.status(409).json({ message });
   } finally {
@@ -107,21 +219,35 @@ router.post("/", async (req, res) => {
   }
 });
 
-// UPDATE product details. Stock is controlled through the Stock page.
-router.put("/:sku", async (req, res) => {
+// UPDATE PRODUCT
+router.put("/:sku", async (req: Request, res: Response) => {
   const sku = String(req.params.sku);
-  const { name, category, price } = req.body;
+  const { name, category, price, stock } =
+    req.body as ProductInput;
+
+  const numericPrice = Number(price);
+  const numericStock = Number(stock);
 
   if (
-    typeof name !== "string" || !name.trim() ||
-    typeof category !== "string" || !category.trim() ||
-    !Number.isFinite(Number(price)) ||
-    Number(price) < 0
+    typeof name !== "string" ||
+    !name.trim() ||
+    typeof category !== "string" ||
+    !category.trim() ||
+    price === undefined ||
+    price === null ||
+    price === "" ||
+    !Number.isFinite(numericPrice) ||
+    numericPrice < 0 ||
+    stock === undefined ||
+    stock === null ||
+    stock === "" ||
+    !Number.isInteger(numericStock) ||
+    numericStock < 0
   ) {
-    res.status(400).json({
-      message: "Please provide valid product details.",
+    return res.status(400).json({
+      message:
+        "Please provide valid product details and a valid stock quantity.",
     });
-    return;
   }
 
   const client = await pool.connect();
@@ -129,9 +255,10 @@ router.put("/:sku", async (req, res) => {
   try {
     await client.query("BEGIN");
 
-    const categoryResult = await client.query(
+    const categoryResult = await client.query<{ id: number }>(
       `
-        INSERT INTO "Category" (name, description, "createdAt", "updatedAt")
+        INSERT INTO "Category"
+          (name, description, "createdAt", "updatedAt")
         VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT (name)
         DO UPDATE SET name = EXCLUDED.name
@@ -140,84 +267,94 @@ router.put("/:sku", async (req, res) => {
       [category.trim(), ""]
     );
 
-    const result = await client.query(
+    const result = await client.query<ProductMutationRow>(
       `
         UPDATE "Product"
         SET
           name = $1,
           "categoryId" = $2,
           price = $3,
+          "panelStock" = $4,
           "updatedAt" = CURRENT_TIMESTAMP
-        WHERE sku = $4
-        RETURNING id, sku, name, price
+        WHERE sku = $5
+        RETURNING id, sku, name, price, "panelStock"
       `,
-      [name.trim(), categoryResult.rows[0].id, Number(price), sku]
+      [
+        name.trim(),
+        categoryResult.rows[0].id,
+        numericPrice,
+        numericStock,
+        sku,
+      ]
     );
 
     if (result.rowCount === 0) {
       await client.query("ROLLBACK");
-      res.status(404).json({ message: "Product not found." });
-      return;
+      return res.status(404).json({
+        message: "Product not found.",
+      });
     }
-
-    const stockResult = await client.query(
-      `
-        SELECT COALESCE(SUM(quantity), 0)::int AS stock
-        FROM "StockItem"
-        WHERE "productId" = $1
-      `,
-      [result.rows[0].id]
-    );
 
     await client.query("COMMIT");
 
+    const product = result.rows[0];
+
     res.json({
-      ...result.rows[0],
+      id: product.id,
+      sku: product.sku,
+      name: product.name,
       category: category.trim(),
-      price: Number(result.rows[0].price),
-      stock: Number(stockResult.rows[0].stock),
+      price: Number(product.price),
+      stock: Number(product.panelStock),
     });
-  } catch (error) {
+  } catch (error: unknown) {
     await client.query("ROLLBACK");
+
     console.error("Update product error:", error);
+
     res.status(500).json({
-      message: "Failed to update product.",
+      message:
+        error instanceof Error
+          ? error.message
+          : "Failed to update product.",
     });
   } finally {
     client.release();
   }
 });
 
-// DELETE product only when it has no related inventory or order records.
-router.delete("/:sku", async (req, res) => {
+// DELETE PRODUCT
+router.delete("/:sku", async (req: Request, res: Response) => {
   const client = await pool.connect();
 
   try {
     await client.query("BEGIN");
 
-    const productResult = await client.query(
+    const productResult = await client.query<{ id: number }>(
       `SELECT id FROM "Product" WHERE sku = $1 FOR UPDATE`,
       [String(req.params.sku)]
     );
 
     if (productResult.rowCount === 0) {
       await client.query("ROLLBACK");
-      res.status(404).json({ message: "Product not found." });
-      return;
+      return res.status(404).json({
+        message: "Product not found.",
+      });
     }
 
     const productId = productResult.rows[0].id;
 
-    const dependencies = await client.query(
-      `
-        SELECT
-          (SELECT COUNT(*) FROM "StockItem" WHERE "productId" = $1) AS stock_items,
-          (SELECT COUNT(*) FROM "StockMovement" WHERE "productId" = $1) AS movements,
-          (SELECT COUNT(*) FROM "PurchaseOrderItem" WHERE "productId" = $1) AS purchases,
-          (SELECT COUNT(*) FROM "SalesOrderItem" WHERE "productId" = $1) AS sales
-      `,
-      [productId]
-    );
+    const dependencies =
+      await client.query<ProductDependencyRow>(
+        `
+          SELECT
+            (SELECT COUNT(*) FROM "StockItem" WHERE "productId" = $1) AS stock_items,
+            (SELECT COUNT(*) FROM "StockMovement" WHERE "productId" = $1) AS movements,
+            (SELECT COUNT(*) FROM "PurchaseOrderItem" WHERE "productId" = $1) AS purchases,
+            (SELECT COUNT(*) FROM "SalesOrderItem" WHERE "productId" = $1) AS sales
+        `,
+        [productId]
+      );
 
     const linked = Object.values(dependencies.rows[0]).some(
       (count) => Number(count) > 0
@@ -225,11 +362,10 @@ router.delete("/:sku", async (req, res) => {
 
     if (linked) {
       await client.query("ROLLBACK");
-      res.status(409).json({
+      return res.status(409).json({
         message:
           "This product cannot be deleted because it is linked to stock, movement history, or orders.",
       });
-      return;
     }
 
     await client.query(
@@ -239,10 +375,14 @@ router.delete("/:sku", async (req, res) => {
 
     await client.query("COMMIT");
 
-    res.json({ message: "Product deleted successfully." });
-  } catch (error) {
+    res.json({
+      message: "Product deleted successfully.",
+    });
+  } catch (error: unknown) {
     await client.query("ROLLBACK");
+
     console.error("Delete product error:", error);
+
     res.status(500).json({
       message: "Failed to delete product.",
     });
