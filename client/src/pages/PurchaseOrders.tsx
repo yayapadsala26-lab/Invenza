@@ -1,9 +1,18 @@
+
 import {
   toApiRecord,
   toApiRows,
+  apiString,
+  apiNumber,
 } from "../types/api";
 
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+} from "react";
+
 import {
   Plus,
   Search,
@@ -38,7 +47,11 @@ interface Warehouse {
   city?: string;
 }
 
-type OrderStatus = "Pending" | "Ordered" | "Received" | "Cancelled";
+type OrderStatus =
+  | "Pending"
+  | "Ordered"
+  | "Received"
+  | "Cancelled";
 
 interface PurchaseOrder {
   id: number;
@@ -56,19 +69,46 @@ interface PurchaseOrder {
   notes: string;
 }
 
-const emptyForm = {
+interface PurchaseOrderForm {
+  supplierId: string;
+  warehouseId: string;
+  productSku: string;
+  quantity: string;
+  unitPrice: string;
+  orderDate: string;
+  expectedDate: string;
+  status: OrderStatus;
+  notes: string;
+}
+
+const today = new Date().toISOString().split("T")[0];
+
+const emptyForm: PurchaseOrderForm = {
   supplierId: "",
   warehouseId: "",
   productSku: "",
   quantity: "1",
   unitPrice: "",
-  orderDate: new Date().toISOString().slice(0, 10),
+  orderDate: today,
   expectedDate: "",
-  status: "Pending" as OrderStatus,
+  status: "Pending",
   notes: "",
 };
 
-const asArray = (value: unknown) => {
+async function getResponse<T>(response: Response): Promise<T> {
+  const data: unknown = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    const record = toApiRecord(data);
+    throw new Error(
+      apiString(record.message, "Something went wrong.")
+    );
+  }
+
+  return data as T;
+}
+
+function asArray(value: unknown) {
   const root = toApiRecord(value);
 
   if (Array.isArray(value)) {
@@ -83,10 +123,103 @@ const asArray = (value: unknown) => {
     return toApiRows(root.rows);
   }
 
-  return [];
-};
+  if (Array.isArray(root.orders)) {
+    return toApiRows(root.orders);
+  }
 
-const PurchaseOrders = () => {
+  return [];
+}
+
+function normalizeSuppliers(data: unknown): Supplier[] {
+  return asArray(data).map((item) => ({
+    id: apiNumber(item.id ?? item.supplier_id),
+    name: apiString(item.name, "Unnamed supplier"),
+  }));
+}
+
+function normalizeProducts(data: unknown): Product[] {
+  return asArray(data).map((item) => ({
+    id: apiNumber(item.id ?? item.product_id),
+    sku: apiString(item.sku ?? item.product_sku),
+    name: apiString(item.name ?? item.product_name, "Unnamed product"),
+    price: apiNumber(item.price ?? item.unit_price),
+  }));
+}
+
+function normalizeWarehouses(data: unknown): Warehouse[] {
+  return asArray(data).map((item) => ({
+    id: apiNumber(item.id ?? item.warehouse_id),
+    name: apiString(item.name ?? item.warehouse_name, "Unnamed warehouse"),
+    city: apiString(item.city),
+  }));
+}
+
+function normalizeStatus(value: unknown): OrderStatus {
+  const status = apiString(value);
+
+  if (status === "Approved") return "Ordered";
+
+  if (
+    status === "Pending" ||
+    status === "Ordered" ||
+    status === "Received" ||
+    status === "Cancelled"
+  ) {
+    return status;
+  }
+
+  return "Pending";
+}
+
+function normalizeOrders(data: unknown): PurchaseOrder[] {
+  return asArray(data).map((item) => {
+    const rawOrderDate = apiString(
+      item.orderDate ?? item.order_date
+    );
+
+    const rawExpectedDate = apiString(
+      item.expectedDate ?? item.expected_date
+    );
+
+    return {
+      id: apiNumber(item.id ?? item.order_id),
+      orderNumber: apiString(
+        item.orderNumber ?? item.order_number,
+        `PO-${item.id ?? item.order_id ?? ""}`
+      ),
+      supplierId: apiNumber(
+        item.supplierId ?? item.supplier_id
+      ),
+      warehouseId: apiNumber(
+        item.warehouseId ?? item.warehouse_id
+      ),
+      warehouseName: apiString(
+        item.warehouseName ?? item.warehouse_name
+      ),
+      productSku: apiString(
+        item.productSku ?? item.product_sku ?? item.sku
+      ),
+      productName: apiString(
+        item.productName ?? item.product_name ?? item.name,
+        "Unknown product"
+      ),
+      quantity: apiNumber(item.quantity),
+      unitPrice: apiNumber(
+        item.unitPrice ?? item.unit_price ?? item.unit_cost
+      ),
+      orderDate: rawOrderDate
+        ? rawOrderDate.slice(0, 10)
+        : "",
+      expectedDate: rawExpectedDate
+        ? rawExpectedDate.slice(0, 10)
+        : "",
+      status: normalizeStatus(item.status),
+      notes: apiString(item.notes),
+    };
+  });
+}
+
+export default function PurchaseOrders() {
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -95,93 +228,59 @@ const PurchaseOrders = () => {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
 
-  const [showModal, setShowModal] = useState(false);
+  const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
 
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState<PurchaseOrderForm>(emptyForm);
   const [error, setError] = useState("");
+  const [pageError, setPageError] = useState("");
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const editingReceivedOrder = orders.find(
-    (order) => order.id === editingId && order.status === "Received"
+    (order) =>
+      order.id === editingId && order.status === "Received"
   );
 
   const loadData = async () => {
-    try {
-      setLoading(true);
-      setError("");
+    setLoading(true);
+    setPageError("");
 
-      const responses = await Promise.all([
+    try {
+      const [
+        ordersResponse,
+        suppliersResponse,
+        productsResponse,
+        warehousesResponse,
+      ] = await Promise.all([
         fetch(`${API_URL}/purchase-orders`),
         fetch(`${API_URL}/suppliers`),
         fetch(`${API_URL}/products`),
         fetch(`${API_URL}/warehouses`),
       ]);
 
-      if (responses.some((response) => !response.ok)) {
-        throw new Error("Unable to load purchase order data.");
-      }
+      const [
+        ordersData,
+        suppliersData,
+        productsData,
+        warehousesData,
+      ] = await Promise.all([
+        getResponse<unknown>(ordersResponse),
+        getResponse<unknown>(suppliersResponse),
+        getResponse<unknown>(productsResponse),
+        getResponse<unknown>(warehousesResponse),
+      ]);
 
-      const [ordersRaw, suppliersRaw, productsRaw, warehousesRaw] =
-        await Promise.all(responses.map((response) => response.json()));
-
-      const supplierList = asArray(suppliersRaw);
-      const productList = asArray(productsRaw);
-      const warehouseList = asArray(warehousesRaw);
-      const orderList = asArray(ordersRaw);
-
-      setSuppliers(
-        supplierList.map((item: any) => ({
-          id: Number(item.id ?? item.supplier_id),
-          name: item.name ?? "",
-        }))
-      );
-
-      setProducts(
-        productList.map((item: any) => ({
-          id: Number(item.id ?? item.product_id),
-          sku: item.sku ?? "",
-          name: item.name ?? "",
-          price: Number(
-            item.price ?? item.unitPrice ?? item.unit_price ?? 0
-          ),
-        }))
-      );
-
-      setWarehouses(
-        warehouseList.map((item: any) => ({
-          id: Number(item.id ?? item.warehouse_id),
-          name: item.name ?? "",
-          city: item.city ?? "",
-        }))
-      );
-
-      setOrders(
-        orderList.map((item: any) => ({
-          id: Number(item.id),
-          orderNumber: item.orderNumber || `PO-${item.id}`,
-          supplierId: Number(item.supplierId ?? item.supplier_id),
-          warehouseId: Number(item.warehouseId ?? item.warehouse_id ?? 0),
-          warehouseName: item.warehouseName ?? "",
-          productSku: item.productSku ?? "",
-          productName: item.productName ?? "",
-          quantity: Number(item.quantity ?? 0),
-          unitPrice: Number(item.unitPrice ?? 0),
-          orderDate: item.orderDate
-            ? String(item.orderDate).slice(0, 10)
-            : "",
-          expectedDate: item.expectedDate
-            ? String(item.expectedDate).slice(0, 10)
-            : "",
-          status: item.status === "Approved" ? "Ordered" : item.status,
-          notes: item.notes ?? "",
-        }))
-      );
+      setOrders(normalizeOrders(ordersData));
+      setSuppliers(normalizeSuppliers(suppliersData));
+      setProducts(normalizeProducts(productsData));
+      setWarehouses(normalizeWarehouses(warehousesData));
     } catch (err) {
-      console.error("Purchase Orders loading error:", err);
-      setError(
-        err instanceof Error ? err.message : "Backend connection failed."
+      setPageError(
+        err instanceof Error
+          ? err.message
+          : "Failed to load purchase orders."
       );
     } finally {
       setLoading(false);
@@ -193,51 +292,52 @@ const PurchaseOrders = () => {
   }, []);
 
   const getSupplierName = (id: number) =>
-    suppliers.find((item) => item.id === id)?.name ?? "Unknown supplier";
+    suppliers.find((supplier) => supplier.id === id)?.name ??
+    "Unknown supplier";
 
-  const getProductName = (sku: string, savedName?: string) =>
-    products.find((item) => item.sku === sku)?.name ??
-    savedName ??
+  const getProductName = (sku: string) =>
+    products.find((product) => product.sku === sku)?.name ??
     "Unknown product";
 
   const getWarehouseName = (id: number, savedName?: string) =>
-    warehouses.find((item) => item.id === id)?.name ??
-    savedName ??
+    savedName ||
+    warehouses.find((warehouse) => warehouse.id === id)?.name ||
     "Unknown warehouse";
 
-  const filteredOrders = useMemo(
-    () =>
-      orders.filter((order) => {
-        const searchText = search.toLowerCase();
+  const filteredOrders = useMemo(() => {
+    const term = search.toLowerCase().trim();
 
-        const matchesSearch = [
-          order.orderNumber,
-          getSupplierName(order.supplierId),
-          getProductName(order.productSku, order.productName),
-          getWarehouseName(order.warehouseId, order.warehouseName),
-        ].some((value) => value.toLowerCase().includes(searchText));
+    return orders.filter((order) => {
+      const matchesSearch = [
+        order.orderNumber,
+        getSupplierName(order.supplierId),
+        order.productName,
+        order.productSku,
+        getWarehouseName(order.warehouseId, order.warehouseName),
+        order.status,
+      ].some((value) =>
+        String(value ?? "").toLowerCase().includes(term)
+      );
 
-        return (
-          matchesSearch &&
-          (statusFilter === "All" || order.status === statusFilter)
-        );
-      }),
-    [orders, search, statusFilter, suppliers, products, warehouses]
-  );
+      const matchesStatus =
+        statusFilter === "All" || order.status === statusFilter;
+
+      return matchesSearch && matchesStatus;
+    });
+  }, [orders, suppliers, products, warehouses, search, statusFilter]);
 
   const totalValue = orders
     .filter((order) => order.status !== "Cancelled")
     .reduce(
-      (sum, order) => sum + order.quantity * order.unitPrice,
+      (sum, order) =>
+        sum + order.quantity * order.unitPrice,
       0
     );
 
   const pendingCount = orders.filter(
-    (order) => order.status === "Pending"
-  ).length;
-
-  const orderedCount = orders.filter(
-    (order) => order.status === "Ordered"
+    (order) =>
+      order.status === "Pending" ||
+      order.status === "Ordered"
   ).length;
 
   const receivedCount = orders.filter(
@@ -246,12 +346,9 @@ const PurchaseOrders = () => {
 
   const openAddModal = () => {
     setEditingId(null);
-    setForm({
-      ...emptyForm,
-      warehouseId: warehouses[0] ? String(warehouses[0].id) : "",
-    });
+    setForm(emptyForm);
     setError("");
-    setShowModal(true);
+    setIsModalOpen(true);
   };
 
   const openEditModal = (order: PurchaseOrder) => {
@@ -259,31 +356,56 @@ const PurchaseOrders = () => {
 
     setForm({
       supplierId: String(order.supplierId),
-      warehouseId: String(order.warehouseId || ""),
+      warehouseId: String(order.warehouseId),
       productSku: order.productSku,
       quantity: String(order.quantity),
       unitPrice: String(order.unitPrice),
-      orderDate: order.orderDate,
-      expectedDate: order.expectedDate,
+      orderDate: order.orderDate || today,
+      expectedDate: order.expectedDate || "",
       status: order.status,
-      notes: order.notes,
+      notes: order.notes || "",
     });
 
     setError("");
-    setShowModal(true);
+    setIsModalOpen(true);
+  };
+
+  const closeModal = () => {
+    if (saving) return;
+
+    setIsModalOpen(false);
+    setEditingId(null);
+    setForm(emptyForm);
+    setError("");
+  };
+
+  const updateForm = (
+    field: keyof PurchaseOrderForm,
+    value: string
+  ) => {
+    setForm((previous) => ({
+      ...previous,
+      [field]: value,
+    }));
   };
 
   const handleProductChange = (sku: string) => {
-    const product = products.find((item) => item.sku === sku);
+    const selectedProduct = products.find(
+      (product) => product.sku === sku
+    );
 
     setForm((previous) => ({
       ...previous,
       productSku: sku,
-      unitPrice: product ? String(product.price) : "",
+      unitPrice: selectedProduct
+        ? String(selectedProduct.price)
+        : previous.unitPrice,
     }));
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (
+    event: FormEvent<HTMLFormElement>
+  ) => {
     event.preventDefault();
     setError("");
 
@@ -292,88 +414,88 @@ const PurchaseOrders = () => {
     const quantity = Number(form.quantity);
     const unitPrice = Number(form.unitPrice);
 
-    if (!suppliers.some((item) => item.id === supplierId)) {
-      setError("Please select a valid supplier.");
+    if (!supplierId || !warehouseId || !form.productSku) {
+      setError(
+        "Please select a supplier, warehouse and product."
+      );
       return;
     }
 
-    if (!warehouses.some((item) => item.id === warehouseId)) {
-      setError("Please select a valid warehouse.");
+    if (
+      !Number.isInteger(quantity) ||
+      quantity <= 0
+    ) {
+      setError("Quantity must be a positive whole number.");
       return;
     }
 
-    if (!products.some((item) => item.sku === form.productSku)) {
-      setError("Please select a valid product.");
+    if (
+      form.unitPrice.trim() === "" ||
+      !Number.isFinite(unitPrice) ||
+      unitPrice < 0
+    ) {
+      setError("Enter a valid unit price.");
       return;
     }
 
-    if (!Number.isInteger(quantity) || quantity <= 0) {
-      setError("Quantity must be a whole number greater than zero.");
+    if (!form.orderDate) {
+      setError("Please select an order date.");
       return;
     }
 
-    if (!Number.isFinite(unitPrice) || unitPrice < 0) {
-      setError("Please enter a valid unit price.");
-      return;
-    }
-
-    if (!form.orderDate || !form.expectedDate) {
-      setError("Please select both order and expected delivery dates.");
-      return;
-    }
-
-    if (form.expectedDate < form.orderDate) {
-      setError("Expected delivery cannot be before the order date.");
+    if (
+      form.expectedDate &&
+      form.expectedDate < form.orderDate
+    ) {
+      setError(
+        "Expected delivery date cannot be before the order date."
+      );
       return;
     }
 
     if (editingReceivedOrder) {
-      setError("Received purchase orders cannot be edited.");
+      setError(
+        "A received purchase order cannot be edited because its stock has already been added."
+      );
       return;
     }
 
-    const orderData = {
+    const payload = {
       supplierId,
       warehouseId,
       productSku: form.productSku,
       quantity,
       unitPrice,
       orderDate: form.orderDate,
-      expectedDate: form.expectedDate,
+      expectedDate: form.expectedDate || null,
       status: form.status,
       notes: form.notes.trim(),
     };
 
+    setSaving(true);
+
     try {
-      setSaving(true);
+      const url = editingId
+        ? `${API_URL}/purchase-orders/${editingId}`
+        : `${API_URL}/purchase-orders`;
 
-      const response = await fetch(
-        editingId !== null
-          ? `${API_URL}/purchase-orders/${editingId}`
-          : `${API_URL}/purchase-orders`,
-        {
-          method: editingId !== null ? "PUT" : "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(orderData),
-        }
-      );
+      const response = await fetch(url, {
+        method: editingId ? "PUT" : "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
 
-      const result = await response.json().catch(() => ({}));
+      await getResponse<unknown>(response);
 
-      if (!response.ok) {
-        throw new Error(result.message || "Failed to save purchase order.");
-      }
-
-      setShowModal(false);
-      setEditingId(null);
-      setForm(emptyForm);
-
+      closeModal();
       await loadData();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Could not save purchase order."
+        err instanceof Error
+          ? err.message
+          : "Failed to save purchase order."
       );
     } finally {
       setSaving(false);
@@ -381,25 +503,36 @@ const PurchaseOrders = () => {
   };
 
   const deleteOrder = async (id: number) => {
-    if (!window.confirm("Are you sure you want to delete this purchase order?")) {
+    const order = orders.find((item) => item.id === id);
+
+    if (!order) return;
+
+    if (order.status === "Received") {
+      window.alert(
+        "A received purchase order cannot be deleted because its stock has already been added."
+      );
       return;
     }
 
+    const confirmed = window.confirm(
+      "Are you sure you want to delete this purchase order?"
+    );
+
+    if (!confirmed) return;
+
     try {
-      const response = await fetch(`${API_URL}/purchase-orders/${id}`, {
-        method: "DELETE",
-      });
+      const response = await fetch(
+        `${API_URL}/purchase-orders/${id}`,
+        { method: "DELETE" }
+      );
 
-      const result = await response.json().catch(() => ({}));
-
-      if (!response.ok) {
-        throw new Error(result.message || "Failed to delete purchase order.");
-      }
-
+      await getResponse<unknown>(response);
       await loadData();
     } catch (err) {
       window.alert(
-        err instanceof Error ? err.message : "Could not delete purchase order."
+        err instanceof Error
+          ? err.message
+          : "Failed to delete purchase order."
       );
     }
   };
@@ -411,74 +544,109 @@ const PurchaseOrders = () => {
       maximumFractionDigits: 2,
     }).format(amount);
 
-  const formatDate = (date: string) =>
-    date
-      ? new Date(date + "T00:00:00").toLocaleDateString("en-IN", {
-          day: "2-digit",
-          month: "short",
-          year: "numeric",
-        })
-      : "—";
+  const formatDate = (date: string) => {
+    if (!date) return "—";
 
-  const getStatusClass = (status: OrderStatus) => status.toLowerCase();
+    const parsed = new Date(`${date}T00:00:00`);
+
+    if (Number.isNaN(parsed.getTime())) return date;
+
+    return parsed.toLocaleDateString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    });
+  };
+
+  const getStatusClass = (status: OrderStatus) => {
+    switch (status) {
+      case "Received":
+        return "status-received";
+      case "Ordered":
+        return "status-ordered";
+      case "Cancelled":
+        return "status-cancelled";
+      default:
+        return "status-pending";
+    }
+  };
 
   return (
-    <div className="purchase-page">
-      <div className="purchase-heading">
+    <div className="purchase-orders-page">
+      <div className="page-heading">
         <div>
-          <span className="purchase-eyebrow">INVENTORY MANAGEMENT</span>
           <h1>Purchase Orders</h1>
-          <p>Create and manage orders placed with your suppliers.</p>
+          <p>
+            Manage supplier orders, expected deliveries and incoming stock.
+          </p>
         </div>
 
-        <button className="purchase-primary-btn" onClick={openAddModal}>
-          <Plus size={18} /> Create Purchase Order
+        <button
+          className="primary-btn"
+          onClick={openAddModal}
+        >
+          <Plus size={18} />
+          Create Purchase Order
         </button>
       </div>
 
+      {pageError && (
+        <div className="purchase-error">
+          {pageError}
+          <button type="button" onClick={() => void loadData()}>
+            Try again
+          </button>
+        </div>
+      )}
+
       <div className="purchase-stats">
-        <div className="purchase-stat-card green">
-          <div className="purchase-stat-icon"><ShoppingCart /></div>
-          <span>Total Order Value</span>
-          <h2>{formatCurrency(totalValue)}</h2>
-          <small>Excluding cancelled orders</small>
+        <div className="purchase-stat-card">
+          <div className="purchase-stat-icon">
+            <ShoppingCart size={21} />
+          </div>
+          <div>
+            <p>Total Purchase Value</p>
+            <h2>{formatCurrency(totalValue)}</h2>
+          </div>
         </div>
 
-        <div className="purchase-stat-card orange">
-          <div className="purchase-stat-icon"><Clock /></div>
-          <span>Pending Orders</span>
-          <h2>{pendingCount}</h2>
-          <small>Awaiting processing</small>
+        <div className="purchase-stat-card">
+          <div className="purchase-stat-icon purchase-icon-yellow">
+            <Clock size={21} />
+          </div>
+          <div>
+            <p>Pending / Ordered</p>
+            <h2>{pendingCount}</h2>
+          </div>
         </div>
 
-        <div className="purchase-stat-card blue">
-          <div className="purchase-stat-icon"><Truck /></div>
-          <span>Ordered</span>
-          <h2>{orderedCount}</h2>
-          <small>Awaiting delivery</small>
+        <div className="purchase-stat-card">
+          <div className="purchase-stat-icon purchase-icon-green">
+            <CheckCircle2 size={21} />
+          </div>
+          <div>
+            <p>Received Orders</p>
+            <h2>{receivedCount}</h2>
+          </div>
         </div>
 
-        <div className="purchase-stat-card purple">
-          <div className="purchase-stat-icon"><CheckCircle2 /></div>
-          <span>Received Orders</span>
-          <h2>{receivedCount}</h2>
-          <small>Successfully received</small>
+        <div className="purchase-stat-card">
+          <div className="purchase-stat-icon purchase-icon-purple">
+            <Package size={21} />
+          </div>
+          <div>
+            <p>Total Orders</p>
+            <h2>{orders.length}</h2>
+          </div>
         </div>
       </div>
 
-      <div className="purchase-list-card">
-        <div className="purchase-list-heading">
-          <div>
-            <h2>All Purchase Orders</h2>
-            <p>View and manage your supplier orders.</p>
-          </div>
-          <span className="purchase-count">{orders.length} orders</span>
-        </div>
-
+      <section className="panel purchase-panel">
         <div className="purchase-toolbar">
           <div className="purchase-search">
             <Search size={18} />
             <input
+              type="text"
               placeholder="Search order, supplier or product..."
               value={search}
               onChange={(event) => setSearch(event.target.value)}
@@ -487,9 +655,12 @@ const PurchaseOrders = () => {
 
           <select
             value={statusFilter}
-            onChange={(event) => setStatusFilter(event.target.value)}
+            onChange={(event) =>
+              setStatusFilter(event.target.value)
+            }
+            className="purchase-filter"
           >
-            <option value="All">All statuses</option>
+            <option value="All">All Statuses</option>
             <option value="Pending">Pending</option>
             <option value="Ordered">Ordered</option>
             <option value="Received">Received</option>
@@ -497,78 +668,97 @@ const PurchaseOrders = () => {
           </select>
         </div>
 
-        {loading ? (
-          <div className="purchase-empty">
-            <p>Loading purchase orders...</p>
-          </div>
-        ) : error && orders.length === 0 ? (
-          <div className="purchase-empty">
-            <h3>Unable to load purchase orders</h3>
-            <p>{error}</p>
-            <button className="purchase-primary-btn" onClick={() => void loadData()}>
-              Try Again
-            </button>
-          </div>
-        ) : filteredOrders.length === 0 ? (
-          <div className="purchase-empty">
-            <div className="purchase-empty-icon"><Package size={30} /></div>
-            <h3>{orders.length === 0 ? "No purchase orders yet" : "No matching orders"}</h3>
-            <p>
-              {orders.length === 0
-                ? "Create your first purchase order to start tracking supplier orders."
-                : "Try changing your search or status filter."}
-            </p>
-            {orders.length === 0 && (
-              <button className="purchase-primary-btn" onClick={openAddModal}>
-                <Plus size={17} /> Create your first order
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="purchase-table-wrap">
-            <table className="purchase-table">
-              <thead>
-                <tr>
-                  <th>ORDER ID</th>
-                  <th>SUPPLIER</th>
-                  <th>PRODUCT</th>
-                  <th>WAREHOUSE</th>
-                  <th>QUANTITY</th>
-                  <th>TOTAL</th>
-                  <th>EXPECTED DATE</th>
-                  <th>STATUS</th>
-                  <th>ACTIONS</th>
-                </tr>
-              </thead>
+        <div className="purchase-table-wrapper">
+          <table className="purchase-table">
+            <thead>
+              <tr>
+                <th>ORDER</th>
+                <th>SUPPLIER</th>
+                <th>PRODUCT</th>
+                <th>WAREHOUSE</th>
+                <th>QUANTITY</th>
+                <th>TOTAL</th>
+                <th>ORDER DATE</th>
+                <th>EXPECTED DATE</th>
+                <th>STATUS</th>
+                <th>ACTIONS</th>
+              </tr>
+            </thead>
 
-              <tbody>
-                {filteredOrders.map((order) => (
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan={10}>
+                    <div className="purchase-empty">
+                      Loading purchase orders...
+                    </div>
+                  </td>
+                </tr>
+              ) : filteredOrders.length > 0 ? (
+                filteredOrders.map((order) => (
                   <tr key={order.id}>
-                    <td><strong>{order.orderNumber}</strong></td>
-                    <td>{getSupplierName(order.supplierId)}</td>
-                    <td>{getProductName(order.productSku, order.productName)}</td>
-                    <td>{getWarehouseName(order.warehouseId, order.warehouseName)}</td>
-                    <td>{order.quantity}</td>
-                    <td className="purchase-total">
-                      {formatCurrency(order.quantity * order.unitPrice)}
-                    </td>
-                    <td>{formatDate(order.expectedDate)}</td>
                     <td>
-                      <span className={`purchase-status ${getStatusClass(order.status)}`}>
+                      <strong>{order.orderNumber}</strong>
+                    </td>
+
+                    <td>
+                      {getSupplierName(order.supplierId)}
+                    </td>
+
+                    <td>
+                      <div className="purchase-product-cell">
+                        <strong>
+                          {order.productName ||
+                            getProductName(order.productSku)}
+                        </strong>
+                        <small>{order.productSku}</small>
+                      </div>
+                    </td>
+
+                    <td>
+                      {getWarehouseName(
+                        order.warehouseId,
+                        order.warehouseName
+                      )}
+                    </td>
+
+                    <td>{order.quantity.toLocaleString()}</td>
+
+                    <td>
+                      <strong>
+                        {formatCurrency(
+                          order.quantity * order.unitPrice
+                        )}
+                      </strong>
+                    </td>
+
+                    <td>{formatDate(order.orderDate)}</td>
+
+                    <td>{formatDate(order.expectedDate)}</td>
+
+                    <td>
+                      <span
+                        className={`purchase-status ${getStatusClass(
+                          order.status
+                        )}`}
+                      >
                         {order.status}
                       </span>
                     </td>
+
                     <td>
                       <div className="purchase-actions">
                         <button
+                          type="button"
                           title="Edit order"
                           onClick={() => openEditModal(order)}
                           disabled={order.status === "Received"}
                         >
                           <Pencil size={16} />
                         </button>
+
                         <button
-                          className="delete"
+                          type="button"
                           title="Delete order"
                           onClick={() => void deleteOrder(order.id)}
                           disabled={order.status === "Received"}
@@ -578,229 +768,277 @@ const PurchaseOrders = () => {
                       </div>
                     </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={10}>
+                    <div className="purchase-empty">
+                      <div className="purchase-empty-icon">
+                        <ShoppingCart size={30} />
+                      </div>
+                      <h3>
+                        {search || statusFilter !== "All"
+                          ? "No matching purchase orders"
+                          : "No purchase orders yet"}
+                      </h3>
+                      <p>
+                        {search || statusFilter !== "All"
+                          ? "Try changing your search or status filter."
+                          : "Create a purchase order to start tracking supplier purchases."}
+                      </p>
 
-      {showModal && (
+                      {!search && statusFilter === "All" && (
+                        <button
+                          className="primary-btn"
+                          onClick={openAddModal}
+                        >
+                          <Plus size={17} />
+                          Create First Order
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {isModalOpen && (
         <div
           className="purchase-modal-overlay"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget && !saving) {
-              setShowModal(false);
-            }
-          }}
+          onClick={closeModal}
         >
-          <div className="purchase-modal">
+          <div
+            className="purchase-modal"
+            onClick={(event) => event.stopPropagation()}
+          >
             <div className="purchase-modal-header">
               <div>
-                <span className="purchase-eyebrow">SUPPLIER MANAGEMENT</span>
                 <h2>
-                  {editingId !== null ? "Edit Purchase Order" : "Create Purchase Order"}
+                  {editingId
+                    ? "Edit Purchase Order"
+                    : "Create Purchase Order"}
                 </h2>
-                <p>Enter the details of your supplier order.</p>
+                <p>
+                  Add supplier, product and delivery details.
+                </p>
               </div>
 
               <button
-                className="purchase-close"
                 type="button"
-                onClick={() => setShowModal(false)}
-                disabled={saving}
+                className="purchase-modal-close"
+                onClick={closeModal}
               >
-                <X />
+                <X size={20} />
               </button>
             </div>
 
             <form onSubmit={handleSubmit}>
-              {error && <div className="purchase-error">{error}</div>}
-
               <div className="purchase-form-grid">
-                <label>
-                  Supplier *
+                <div className="purchase-form-group">
+                  <label>Supplier *</label>
                   <select
-                    required
                     value={form.supplierId}
                     onChange={(event) =>
-                      setForm({ ...form, supplierId: event.target.value })
+                      updateForm("supplierId", event.target.value)
                     }
+                    required
                   >
                     <option value="">Select supplier</option>
                     {suppliers.map((supplier) => (
-                      <option key={supplier.id} value={supplier.id}>
+                      <option
+                        key={supplier.id}
+                        value={supplier.id}
+                      >
                         {supplier.name}
                       </option>
                     ))}
                   </select>
-                </label>
+                </div>
 
-                <label>
-                  Warehouse *
+                <div className="purchase-form-group">
+                  <label>Warehouse *</label>
                   <select
-                    required
                     value={form.warehouseId}
                     onChange={(event) =>
-                      setForm({ ...form, warehouseId: event.target.value })
+                      updateForm("warehouseId", event.target.value)
                     }
+                    required
                   >
                     <option value="">Select warehouse</option>
                     {warehouses.map((warehouse) => (
-                      <option key={warehouse.id} value={warehouse.id}>
+                      <option
+                        key={warehouse.id}
+                        value={warehouse.id}
+                      >
                         {warehouse.name}
-                        {warehouse.city ? ` — ${warehouse.city}` : ""}
+                        {warehouse.city
+                          ? ` — ${warehouse.city}`
+                          : ""}
                       </option>
                     ))}
                   </select>
-                </label>
+                </div>
 
-                <label>
-                  Product *
+                <div className="purchase-form-group full-width">
+                  <label>Product *</label>
                   <select
-                    required
                     value={form.productSku}
-                    onChange={(event) => handleProductChange(event.target.value)}
+                    onChange={(event) =>
+                      handleProductChange(event.target.value)
+                    }
+                    required
                   >
                     <option value="">Select product</option>
                     {products.map((product) => (
-                      <option key={product.id} value={product.sku}>
+                      <option
+                        key={product.sku}
+                        value={product.sku}
+                      >
                         {product.name} ({product.sku})
                       </option>
                     ))}
                   </select>
-                </label>
+                </div>
 
-                <label>
-                  Quantity *
+                <div className="purchase-form-group">
+                  <label>Quantity *</label>
                   <input
                     type="number"
                     min="1"
                     step="1"
-                    required
                     value={form.quantity}
                     onChange={(event) =>
-                      setForm({ ...form, quantity: event.target.value })
+                      updateForm("quantity", event.target.value)
                     }
+                    required
                   />
-                </label>
+                </div>
 
-                <label>
-                  Unit Price (₹) *
+                <div className="purchase-form-group">
+                  <label>Unit Price (₹) *</label>
                   <input
                     type="number"
                     min="0"
                     step="0.01"
-                    required
                     value={form.unitPrice}
                     onChange={(event) =>
-                      setForm({ ...form, unitPrice: event.target.value })
+                      updateForm("unitPrice", event.target.value)
+                    }
+                    placeholder="Enter unit price"
+                    required
+                  />
+                </div>
+
+                <div className="purchase-form-group">
+                  <label>
+                    <CalendarDays size={15} />
+                    Order Date *
+                  </label>
+                  <input
+                    type="date"
+                    value={form.orderDate}
+                    onChange={(event) =>
+                      updateForm("orderDate", event.target.value)
+                    }
+                    required
+                  />
+                </div>
+
+                <div className="purchase-form-group">
+                  <label>
+                    <Truck size={15} />
+                    Expected Delivery
+                  </label>
+                  <input
+                    type="date"
+                    value={form.expectedDate}
+                    min={form.orderDate}
+                    onChange={(event) =>
+                      updateForm("expectedDate", event.target.value)
                     }
                   />
-                </label>
+                </div>
 
-                <label>
-                  Order Date *
-                  <div className="purchase-date-input">
-                    <CalendarDays size={17} />
-                    <input
-                      type="date"
-                      required
-                      value={form.orderDate}
-                      onChange={(event) =>
-                        setForm({ ...form, orderDate: event.target.value })
-                      }
-                    />
-                  </div>
-                </label>
-
-                <label>
-                  Expected Delivery *
-                  <div className="purchase-date-input">
-                    <CalendarDays size={17} />
-                    <input
-                      type="date"
-                      required
-                      min={form.orderDate}
-                      value={form.expectedDate}
-                      onChange={(event) =>
-                        setForm({ ...form, expectedDate: event.target.value })
-                      }
-                    />
-                  </div>
-                </label>
-
-                <label className="purchase-full-width">
-                  Order Status
+                <div className="purchase-form-group">
+                  <label>Order Status</label>
                   <select
                     value={form.status}
                     onChange={(event) =>
-                      setForm({
-                        ...form,
-                        status: event.target.value as OrderStatus,
-                      })
+                      updateForm(
+                        "status",
+                        event.target.value as OrderStatus
+                      )
                     }
+                    disabled={Boolean(editingReceivedOrder)}
                   >
                     <option value="Pending">Pending</option>
                     <option value="Ordered">Ordered</option>
                     <option value="Received">Received</option>
                     <option value="Cancelled">Cancelled</option>
                   </select>
-                </label>
+                </div>
 
-                <label className="purchase-full-width">
-                  Notes (Optional)
+                <div className="purchase-form-group full-width">
+                  <label>Notes</label>
                   <textarea
-                    rows={3}
-                    placeholder="Add any additional order details..."
                     value={form.notes}
                     onChange={(event) =>
-                      setForm({ ...form, notes: event.target.value })
+                      updateForm("notes", event.target.value)
                     }
+                    placeholder="Additional order details..."
+                    rows={3}
                   />
-                </label>
+                </div>
               </div>
 
-              {form.status === "Received" && (
-                <p className="purchase-error">
-                  Saving as Received will immediately add this order's quantity
-                  to the selected warehouse stock.
-                </p>
-              )}
-
-              <div className="purchase-modal-footer">
-                <div>
+              {form.quantity && form.unitPrice && (
+                <div className="purchase-total-preview">
                   <span>Order Total</span>
                   <strong>
                     {formatCurrency(
-                      (Number(form.quantity) || 0) *
-                      (Number(form.unitPrice) || 0)
+                      Math.max(0, Number(form.quantity)) *
+                        Math.max(0, Number(form.unitPrice))
                     )}
                   </strong>
                 </div>
+              )}
 
-                <div className="purchase-modal-buttons">
-                  <button
-                    type="button"
-                    className="purchase-cancel-btn"
-                    onClick={() => setShowModal(false)}
-                    disabled={saving}
-                  >
-                    Cancel
-                  </button>
-
-                  <button
-                    type="submit"
-                    className="purchase-primary-btn"
-                    disabled={saving}
-                  >
-                    {saving
-                      ? "Saving..."
-                      : editingId !== null
-                        ? "Save Changes"
-                        : "Create Order"}
-                  </button>
+              {form.status === "Received" && !editingReceivedOrder && (
+                <div className="purchase-warning">
+                  <CheckCircle2 size={17} />
+                  Marking this order as Received will add its quantity
+                  to the selected warehouse's stock.
                 </div>
+              )}
+
+              {error && (
+                <p className="purchase-error">{error}</p>
+              )}
+
+              <div className="purchase-form-actions">
+                <button
+                  type="button"
+                  className="purchase-cancel-btn"
+                  onClick={closeModal}
+                  disabled={saving}
+                >
+                  Cancel
+                </button>
+
+                <button
+                  type="submit"
+                  className="primary-btn"
+                  disabled={saving}
+                >
+                  {saving
+                    ? "Saving..."
+                    : editingId
+                      ? "Update Order"
+                      : "Create Order"}
+                </button>
               </div>
             </form>
           </div>
@@ -808,6 +1046,4 @@ const PurchaseOrders = () => {
       )}
     </div>
   );
-};
-
-export default PurchaseOrders;
+}

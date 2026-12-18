@@ -1,3 +1,4 @@
+
 import {
   toApiRecord,
   toApiRows,
@@ -72,10 +73,13 @@ interface LegacyStockItem {
 }
 
 async function getResponse<T>(response: Response): Promise<T> {
-  const data = await response.json().catch(() => ({}));
+  const data: unknown = await response.json().catch(() => null);
 
   if (!response.ok) {
-    throw new Error(data.message || "Something went wrong.");
+    const record = toApiRecord(data);
+    throw new Error(
+      apiString(record.message, "Something went wrong.")
+    );
   }
 
   return data as T;
@@ -86,8 +90,18 @@ function readLegacyStock(key: string): LegacyStockItem[] {
     const saved = localStorage.getItem(key);
     if (!saved) return [];
 
-    const parsed = JSON.parse(saved);
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed: unknown = JSON.parse(saved);
+
+    if (!Array.isArray(parsed)) return [];
+
+    return parsed.filter(
+      (item): item is LegacyStockItem =>
+        typeof item === "object" &&
+        item !== null &&
+        "productSku" in item &&
+        "warehouseId" in item &&
+        "quantity" in item
+    );
   } catch {
     return [];
   }
@@ -130,6 +144,63 @@ function normalizeWarehouses(data: unknown): WarehouseItem[] {
   }));
 }
 
+function normalizeStock(data: unknown): StockItem[] {
+  return toApiRows(data).map((item) => ({
+    id: apiNumber(item.id ?? item.stock_id),
+    productSku: apiString(item.productSku ?? item.sku),
+    productName: apiString(
+      item.productName ?? item.name,
+      "Unknown product"
+    ),
+    warehouseId: apiNumber(
+      item.warehouseId ?? item.warehouse_id
+    ),
+    warehouseName: apiString(
+      item.warehouseName ?? item.warehouse,
+      "Unknown warehouse"
+    ),
+    quantity: apiNumber(item.quantity),
+    category: apiString(item.category),
+    price: apiNumber(item.price),
+    reorderLevel: apiNumber(
+      item.reorderLevel ?? item.reorder_level
+    ),
+  }));
+}
+
+function normalizeMovements(data: unknown): Movement[] {
+  return toApiRows(data).map((item) => {
+    const rawType = apiString(
+      item.type ?? item.movement_type
+    );
+
+    const type: MovementType =
+      rawType === "OUT" || rawType === "ADJUST"
+        ? rawType
+        : "IN";
+
+    return {
+      id: apiNumber(item.id ?? item.movement_id),
+      productSku: apiString(item.productSku ?? item.sku),
+      productName: apiString(
+        item.productName ?? item.name,
+        "Unknown product"
+      ),
+      warehouseId: apiNumber(
+        item.warehouseId ?? item.warehouse_id
+      ),
+      warehouseName: apiString(
+        item.warehouseName ?? item.warehouse,
+        "Unknown warehouse"
+      ),
+      type,
+      quantity: apiNumber(item.quantity),
+      date: apiString(item.date ?? item.created_at),
+      reference: apiString(item.reference),
+      notes: apiString(item.notes),
+    };
+  });
+}
 
 export default function Stock() {
   const [stock, setStock] = useState<StockItem[]>([]);
@@ -174,51 +245,17 @@ export default function Stock() {
         stockData,
         movementsData,
       ] = await Promise.all([
-        getResponse<any>(productsResponse),
-        getResponse<any>(warehousesResponse),
-        getResponse<any>(stockResponse),
-        getResponse<any>(movementsResponse),
+        getResponse<unknown>(productsResponse),
+        getResponse<unknown>(warehousesResponse),
+        getResponse<unknown>(stockResponse),
+        getResponse<unknown>(movementsResponse),
       ]);
 
       const loadedProducts = normalizeProducts(productsData);
       const loadedWarehouses = normalizeWarehouses(warehousesData);
 
-      let loadedStock: StockItem[] = Array.isArray(stockData)
-        ? stockData.map((item: any) => ({
-            id: Number(item.id),
-            productSku: String(item.productSku ?? item.sku ?? ""),
-            productName: String(
-              item.productName ?? item.name ?? "Unknown product"
-            ),
-            warehouseId: Number(item.warehouseId),
-            warehouseName: String(
-              item.warehouseName ?? item.warehouse ?? "Unknown warehouse"
-            ),
-            quantity: Number(item.quantity ?? 0),
-            category: item.category,
-            price: Number(item.price ?? 0),
-            reorderLevel: Number(item.reorderLevel ?? 0),
-          }))
-        : [];
-
-      let loadedMovements: Movement[] = Array.isArray(movementsData)
-        ? movementsData.map((item: any) => ({
-            id: Number(item.id),
-            productSku: String(item.productSku ?? item.sku ?? ""),
-            productName: String(
-              item.productName ?? item.name ?? "Unknown product"
-            ),
-            warehouseId: Number(item.warehouseId),
-            warehouseName: String(
-              item.warehouseName ?? item.warehouse ?? "Unknown warehouse"
-            ),
-            type: item.type as MovementType,
-            quantity: Number(item.quantity ?? 0),
-            date: item.date,
-            reference: item.reference,
-            notes: item.notes,
-          }))
-        : [];
+      let loadedStock = normalizeStock(stockData);
+      let loadedMovements = normalizeMovements(movementsData);
 
       // Migrate old browser stock records if they still exist.
       if (localStorage.getItem("invenza-stock") !== null) {
@@ -258,11 +295,13 @@ export default function Stock() {
             }),
           });
 
-          await getResponse<any>(response);
+          await getResponse<unknown>(response);
         }
 
         if (unmatchedRecords.length > 0) {
-          const previous = readLegacyStock("invenza-stock-unmatched");
+          const previous = readLegacyStock(
+            "invenza-stock-unmatched"
+          );
 
           localStorage.setItem(
             "invenza-stock-unmatched",
@@ -272,49 +311,21 @@ export default function Stock() {
 
         localStorage.removeItem("invenza-stock");
 
-        const [updatedStockResponse, updatedMovementsResponse] =
-          await Promise.all([
-            fetch(`${API_URL}/stock`),
-            fetch(`${API_URL}/stock/movements`),
-          ]);
-
-        const [updatedStock, updatedMovements] = await Promise.all([
-          getResponse<any>(updatedStockResponse),
-          getResponse<any>(updatedMovementsResponse),
+        const [
+          updatedStockResponse,
+          updatedMovementsResponse,
+        ] = await Promise.all([
+          fetch(`${API_URL}/stock`),
+          fetch(`${API_URL}/stock/movements`),
         ]);
 
-        loadedStock = Array.isArray(updatedStock)
-          ? updatedStock.map((item: any) => ({
-              id: Number(item.id),
-              productSku: String(item.productSku ?? item.sku ?? ""),
-              productName: String(item.productName ?? item.name ?? ""),
-              warehouseId: Number(item.warehouseId),
-              warehouseName: String(
-                item.warehouseName ?? item.warehouse ?? ""
-              ),
-              quantity: Number(item.quantity ?? 0),
-              category: item.category,
-              price: Number(item.price ?? 0),
-              reorderLevel: Number(item.reorderLevel ?? 0),
-            }))
-          : [];
+        const [updatedStock, updatedMovements] = await Promise.all([
+          getResponse<unknown>(updatedStockResponse),
+          getResponse<unknown>(updatedMovementsResponse),
+        ]);
 
-        loadedMovements = Array.isArray(updatedMovements)
-          ? updatedMovements.map((item: any) => ({
-              id: Number(item.id),
-              productSku: String(item.productSku ?? item.sku ?? ""),
-              productName: String(item.productName ?? item.name ?? ""),
-              warehouseId: Number(item.warehouseId),
-              warehouseName: String(
-                item.warehouseName ?? item.warehouse ?? ""
-              ),
-              type: item.type as MovementType,
-              quantity: Number(item.quantity ?? 0),
-              date: item.date,
-              reference: item.reference,
-              notes: item.notes,
-            }))
-          : [];
+        loadedStock = normalizeStock(updatedStock);
+        loadedMovements = normalizeMovements(updatedMovements);
       }
 
       setProducts(loadedProducts);
@@ -323,7 +334,9 @@ export default function Stock() {
       setMovements(loadedMovements);
     } catch (err) {
       setPageError(
-        err instanceof Error ? err.message : "Failed to load stock data."
+        err instanceof Error
+          ? err.message
+          : "Failed to load stock data."
       );
     } finally {
       setLoading(false);
@@ -439,7 +452,9 @@ export default function Stock() {
     }
 
     if (movementType !== "ADJUST" && parsedQuantity <= 0) {
-      setError("Stock In and Stock Out quantities must be greater than 0.");
+      setError(
+        "Stock In and Stock Out quantities must be greater than 0."
+      );
       return;
     }
 
@@ -457,7 +472,7 @@ export default function Stock() {
         }),
       });
 
-      await getResponse<any>(response);
+      await getResponse<unknown>(response);
 
       setIsModalOpen(false);
       setQuantity("");
