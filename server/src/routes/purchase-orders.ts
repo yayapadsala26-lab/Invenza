@@ -1,7 +1,7 @@
 
 import { Router, type Request, type Response } from "express";
 import pool from "../config/db";
-import type { PoolClient } from "pg";
+import type { Pool, PoolClient } from "pg";
 
 const router = Router();
 
@@ -13,7 +13,16 @@ const toDatabaseStatus = (status: string) =>
 const toFrontendStatus = (status: string) =>
   status === "Approved" ? "Ordered" : status;
 
-async function getOrder(id: number, db: any = pool) {
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : "An unexpected database error occurred.";
+}
+
+async function getOrder(
+  id: number,
+  db: Pool | PoolClient = pool
+) {
   const result = await db.query(
     `
     SELECT
@@ -58,14 +67,16 @@ async function getOrder(id: number, db: any = pool) {
     orderNumber: row.orderNumber,
     supplierId: Number(row.supplierId),
     supplierName: row.supplierName,
-    warehouseId: row.warehouseId === null ? null : Number(row.warehouseId),
+    warehouseId:
+      row.warehouseId === null ? null : Number(row.warehouseId),
     warehouseName: row.warehouseName || "",
     orderDate: row.orderDate,
     expectedDate: row.expectedDate,
     status: toFrontendStatus(row.status),
     notes: row.notes || "",
     total: Number(row.total || 0),
-    productId: row.productId === null ? null : Number(row.productId),
+    productId:
+      row.productId === null ? null : Number(row.productId),
     productSku: row.productSku || "",
     productName: row.productName || "",
     quantity: Number(row.quantity || 0),
@@ -93,6 +104,10 @@ async function receivePurchaseOrder(
 
   for (const item of items.rows) {
     const quantity = Number(item.quantity);
+
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      throw new Error("Purchase order contains an invalid quantity.");
+    }
 
     await db.query(
       `
@@ -146,14 +161,15 @@ router.get("/", async (_req: Request, res: Response) => {
     );
 
     const orders = await Promise.all(
-      result.rows.map((row: any) =>
+      result.rows.map((row) =>
         getOrder(Number(row.purchase_order_id))
       )
     );
 
     res.json(orders.filter(Boolean));
-  } catch (error) {
+  } catch (error: unknown) {
     console.error("Get purchase orders error:", error);
+
     res.status(500).json({
       message: "Failed to fetch purchase orders.",
     });
@@ -163,6 +179,7 @@ router.get("/", async (_req: Request, res: Response) => {
 // CREATE PURCHASE ORDER
 router.post("/", async (req: Request, res: Response) => {
   const db = await pool.connect();
+  let transactionStarted = false;
 
   try {
     const {
@@ -188,18 +205,21 @@ router.post("/", async (req: Request, res: Response) => {
       !Number.isInteger(warehouse) || warehouse <= 0 ||
       !String(productSku || "").trim() ||
       !Number.isInteger(qty) || qty <= 0 ||
-      !Number.isFinite(price) || price < 0 ||
+      !Number.isFinite(price) || price <= 0 ||
       !validStatuses.includes(dbStatus) ||
       !orderDate ||
       !expectedDate ||
-      expectedDate < orderDate
+      String(expectedDate).slice(0, 10) <
+        String(orderDate).slice(0, 10)
     ) {
       return res.status(400).json({
-        message: "Please provide valid supplier, warehouse, product, quantity, price and dates.",
+        message:
+          "Please provide valid supplier, warehouse, product, quantity, price and dates.",
       });
     }
 
     await db.query("BEGIN");
+    transactionStarted = true;
 
     const supplierResult = await db.query(
       `SELECT supplier_id FROM suppliers WHERE supplier_id = $1`,
@@ -275,15 +295,18 @@ router.post("/", async (req: Request, res: Response) => {
     }
 
     await db.query("COMMIT");
+    transactionStarted = false;
 
     res.status(201).json(await getOrder(id));
-  } catch (error: any) {
-    await db.query("ROLLBACK");
+  } catch (error: unknown) {
+    if (transactionStarted) {
+      await db.query("ROLLBACK");
+    }
 
     console.error("Create purchase order error:", error);
 
     res.status(400).json({
-      message: error.message || "Failed to create purchase order.",
+      message: getErrorMessage(error),
     });
   } finally {
     db.release();
@@ -293,6 +316,7 @@ router.post("/", async (req: Request, res: Response) => {
 // UPDATE PURCHASE ORDER
 router.put("/:id", async (req: Request, res: Response) => {
   const db = await pool.connect();
+  let transactionStarted = false;
 
   try {
     const id = Number(req.params.id);
@@ -326,11 +350,12 @@ router.put("/:id", async (req: Request, res: Response) => {
       !Number.isInteger(warehouse) || warehouse <= 0 ||
       !String(productSku || "").trim() ||
       !Number.isInteger(qty) || qty <= 0 ||
-      !Number.isFinite(price) || price < 0 ||
+      !Number.isFinite(price) || price <= 0 ||
       !validStatuses.includes(dbStatus) ||
       !orderDate ||
       !expectedDate ||
-      expectedDate < orderDate
+      String(expectedDate).slice(0, 10) <
+        String(orderDate).slice(0, 10)
     ) {
       return res.status(400).json({
         message: "Please provide valid purchase order details.",
@@ -338,6 +363,7 @@ router.put("/:id", async (req: Request, res: Response) => {
     }
 
     await db.query("BEGIN");
+    transactionStarted = true;
 
     const existing = await db.query(
       `
@@ -456,15 +482,18 @@ router.put("/:id", async (req: Request, res: Response) => {
     }
 
     await db.query("COMMIT");
+    transactionStarted = false;
 
     res.json(await getOrder(id));
-  } catch (error: any) {
-    await db.query("ROLLBACK");
+  } catch (error: unknown) {
+    if (transactionStarted) {
+      await db.query("ROLLBACK");
+    }
 
     console.error("Update purchase order error:", error);
 
     res.status(400).json({
-      message: error.message || "Failed to update purchase order.",
+      message: getErrorMessage(error),
     });
   } finally {
     db.release();
@@ -474,6 +503,7 @@ router.put("/:id", async (req: Request, res: Response) => {
 // DELETE PURCHASE ORDER
 router.delete("/:id", async (req: Request, res: Response) => {
   const db = await pool.connect();
+  let transactionStarted = false;
 
   try {
     const id = Number(req.params.id);
@@ -485,6 +515,7 @@ router.delete("/:id", async (req: Request, res: Response) => {
     }
 
     await db.query("BEGIN");
+    transactionStarted = true;
 
     const order = await db.query(
       `
@@ -515,17 +546,20 @@ router.delete("/:id", async (req: Request, res: Response) => {
     );
 
     await db.query("COMMIT");
+    transactionStarted = false;
 
     res.json({
       message: "Purchase order deleted successfully.",
     });
-  } catch (error: any) {
-    await db.query("ROLLBACK");
+  } catch (error: unknown) {
+    if (transactionStarted) {
+      await db.query("ROLLBACK");
+    }
 
     console.error("Delete purchase order error:", error);
 
     res.status(400).json({
-      message: error.message || "Failed to delete purchase order.",
+      message: getErrorMessage(error),
     });
   } finally {
     db.release();

@@ -168,13 +168,21 @@ CREATE TABLE stock_movements (
 CREATE TABLE purchase_orders (
     purchase_order_id SERIAL PRIMARY KEY,
     supplier_id INTEGER NOT NULL,
+    warehouse_id INTEGER NOT NULL,
     order_date TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expected_date DATE NOT NULL,
     status VARCHAR(20) NOT NULL DEFAULT 'Pending',
+    notes TEXT,
     total_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
 
     CONSTRAINT fk_purchase_orders_supplier
         FOREIGN KEY (supplier_id)
         REFERENCES suppliers(supplier_id)
+        ON DELETE RESTRICT,
+
+    CONSTRAINT fk_purchase_orders_warehouse
+        FOREIGN KEY (warehouse_id)
+        REFERENCES warehouses(warehouse_id)
         ON DELETE RESTRICT,
 
     CONSTRAINT chk_purchase_orders_status
@@ -183,7 +191,10 @@ CREATE TABLE purchase_orders (
         ),
 
     CONSTRAINT chk_purchase_orders_total
-        CHECK (total_amount >= 0)
+        CHECK (total_amount >= 0),
+
+    CONSTRAINT chk_purchase_orders_expected_date
+        CHECK (expected_date >= order_date::date)
 );
 
 -- 10. PURCHASE ORDER ITEMS
@@ -217,7 +228,8 @@ CREATE TABLE sales_orders (
     customer_id INTEGER NOT NULL,
     warehouse_id INTEGER NOT NULL,
     order_date TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    status VARCHAR(20) NOT NULL DEFAULT 'Completed',
+    status VARCHAR(20) NOT NULL DEFAULT 'Pending',
+    notes TEXT,
     total_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
 
     CONSTRAINT fk_sales_orders_customer

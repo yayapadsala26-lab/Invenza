@@ -1,4 +1,4 @@
-
+﻿
 # Invenza — Inventory Management System
 
 Invenza is a full-stack inventory management application built with React, TypeScript, Node.js, Express.js and PostgreSQL.
@@ -28,15 +28,25 @@ It provides product management, category management, supplier management, wareho
 Invenza/
 ├── client/
 │   └── src/
+│       ├── components/
+│       ├── layouts/
+│       ├── pages/
+│       ├── services/
+│       └── types/
 ├── server/
+│   ├── db/
+│   │   └── queries/
+│   │       ├── migrations/
+│   │       ├── reports/
+│   │       ├── schema.sql
+│   │       ├── seed.sql
+│   │       └── indexes.sql
 │   └── src/
 │       ├── config/
 │       ├── routes/
+│       ├── lib/
+│       ├── middleware/
 │       └── shared-types.ts
-├── db/
-│   └── queries/
-│       ├── schema.sql
-│       └── seed.sql
 ├── .gitignore
 └── README.md
 ```
@@ -76,7 +86,7 @@ Open pgAdmin:
 3. Open `server/db/queries/schema.sql`.
 4. Execute the complete SQL script.
 
-The schema script is intended for a fresh, empty database.
+**Important:** The schema script is intended for a fresh, empty database. Do not execute it over an existing populated database.
 
 ### 4. Insert sample data
 
@@ -171,11 +181,11 @@ npm.cmd run build
 
 ## Database Design
 
-Invenza uses PostgreSQL with plain SQL queries through the `pg` package.
+Invenza uses PostgreSQL with plain SQL queries through the `pg` package. It does not use Prisma.
 
 The database uses lowercase `snake_case` table and column names.
 
-Main tables:
+### Main Tables
 
 - `categories`
 - `customers`
@@ -190,14 +200,39 @@ Main tables:
 - `sales_orders`
 - `sales_order_items`
 
-Database views:
+### Database Views
 
 - `v_low_stock`
 - `v_stock_summary`
 
+### Database Integrity
+
+The database uses:
+
+- Primary keys and foreign keys to maintain relationships.
+- CHECK constraints to prevent invalid quantities, prices and statuses.
+- NOT NULL constraints for required information.
+- Unique constraints to prevent duplicate records.
+- Indexes to support commonly used queries.
+- Database views for reusable inventory summaries.
+
 Stock is maintained by product and warehouse in the `stock` table. It is not duplicated in the `products` table.
 
-Database constraints enforce valid quantities, prices, relationships and order statuses.
+### SQL Queries and Reports
+
+Database scripts are maintained in:
+
+```text
+server/db/queries/
+```
+
+The directory contains:
+
+- `schema.sql` — database table and view definitions.
+- `seed.sql` — optional demonstration data.
+- `indexes.sql` — database indexes.
+- `migrations/` — changes for existing database structures.
+- `reports/` — SQL queries used for inventory and business analysis.
 
 ## Main Features
 
@@ -217,9 +252,11 @@ Database constraints enforce valid quantities, prices, relationships and order s
 
 - The SQL schema is intended for a fresh database.
 - Do not run the schema over an existing populated database.
+- Use the appropriate migration scripts when updating an existing database.
 - Sample data is optional.
 - Database credentials must remain in the backend environment file.
 - The frontend and backend must be configured to communicate with each other.
+- The project uses PostgreSQL and plain SQL through `node-postgres`; Prisma is not required.
 
 ## Repository
 

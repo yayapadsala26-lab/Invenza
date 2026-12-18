@@ -111,3 +111,36 @@ export interface ProductDependencyRow {
   purchases: number | string;
   sales: number | string;
 }
+export interface PurchaseOrderInput {
+  supplierId: number;
+  warehouseId: number;
+  productSku: string;
+  quantity: number;
+  unitPrice: number;
+  orderDate: string;
+  expectedDate: string;
+  status?: OrderStatus;
+  notes?: string;
+}
+
+export interface SalesOrderItemInput {
+  productSku: string;
+  quantity: number;
+  unitPrice?: number;
+}
+
+export interface SalesOrderInput {
+  customerName: string;
+  customerEmail?: string;
+  warehouseId: number;
+  notes?: string;
+  items: SalesOrderItemInput[];
+}
+
+export interface WarehouseInventory {
+  productId: number;
+  productSku: string;
+  productName: string;
+  quantity: number;
+  unitPrice: number;
+}

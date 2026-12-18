@@ -5,6 +5,8 @@ import type { PoolClient } from "pg";
 
 const router = Router();
 
+type Database = typeof pool | PoolClient;
+
 type OrderItemInput = {
   productSku: string;
   quantity: number | string;
@@ -20,7 +22,36 @@ type PreparedItem = {
 
 const VALID_STATUSES = ["Pending", "Completed", "Cancelled"];
 
-async function getOrder(id: number, db: any = pool) {
+class ApiError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "An unexpected error occurred.";
+}
+
+function getOptionalText(value: unknown): string | null {
+  const text = String(value ?? "").trim();
+  return text || null;
+}
+
+async function rollback(db: PoolClient, active: boolean) {
+  if (!active) return;
+
+  try {
+    await db.query("ROLLBACK");
+  } catch (error) {
+    console.error("Sales order rollback error:", error);
+  }
+}
+
+// GET ONE SALES ORDER
+async function getOrder(id: number, db: Database = pool) {
   const header = await db.query(
     `
     SELECT
@@ -45,7 +76,7 @@ async function getOrder(id: number, db: any = pool) {
     [id]
   );
 
-  if (!header.rowCount) return null;
+  if (header.rows.length === 0) return null;
 
   const items = await db.query(
     `
@@ -76,7 +107,7 @@ async function getOrder(id: number, db: any = pool) {
       name: order.warehouseName,
       city: order.warehouseCity,
     },
-    items: items.rows.map((item: any) => ({
+    items: items.rows.map((item) => ({
       ...item,
       productId: Number(item.productId),
       quantity: Number(item.quantity),
@@ -85,13 +116,13 @@ async function getOrder(id: number, db: any = pool) {
   };
 }
 
-// Prepare and validate order products.
+// VALIDATE AND PREPARE PRODUCTS
 async function prepareItems(
   db: PoolClient,
   items: unknown
 ): Promise<PreparedItem[]> {
   if (!Array.isArray(items) || items.length === 0) {
-    throw new Error("Add at least one product to the order.");
+    throw new ApiError("Add at least one product to the order.");
   }
 
   const prepared: PreparedItem[] = [];
@@ -100,8 +131,8 @@ async function prepareItems(
     const sku = String(raw.productSku || "").trim();
     const quantity = Number(raw.quantity);
 
-    if (!sku || !Number.isInteger(quantity) || quantity <= 0) {
-      throw new Error(
+    if (!sku || !Number.isSafeInteger(quantity) || quantity <= 0) {
+      throw new ApiError(
         "Every product needs a valid SKU and positive quantity."
       );
     }
@@ -115,31 +146,35 @@ async function prepareItems(
       [sku]
     );
 
-    if (!product.rowCount) {
-      throw new Error(`Product ${sku} was not found.`);
+    if (product.rows.length === 0) {
+      throw new ApiError(`Product ${sku} was not found.`);
     }
 
     const unitPrice =
-      raw.unitPrice === undefined
+      raw.unitPrice === undefined || raw.unitPrice === null
         ? Number(product.rows[0].unit_price)
         : Number(raw.unitPrice);
 
-    if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
-      throw new Error(`Invalid selling price for ${sku}.`);
+    if (
+      !Number.isFinite(unitPrice) ||
+      unitPrice <= 0 ||
+      !Number.isFinite(Number(unitPrice.toFixed(2)))
+    ) {
+      throw new ApiError(`Invalid selling price for ${sku}.`);
     }
 
     prepared.push({
       productId: Number(product.rows[0].product_id),
       productSku: sku,
       quantity,
-      unitPrice,
+      unitPrice: Number(unitPrice.toFixed(2)),
     });
   }
 
   return prepared;
 }
 
-// Check available stock in the selected warehouse.
+// VALIDATE STOCK IN THE SELECTED WAREHOUSE
 async function validateWarehouseStock(
   db: PoolClient,
   warehouseId: number,
@@ -150,13 +185,12 @@ async function validateWarehouseStock(
   for (const item of items) {
     requestedByProduct.set(
       item.productId,
-      (requestedByProduct.get(item.productId) || 0) +
-        item.quantity
+      (requestedByProduct.get(item.productId) || 0) + item.quantity
     );
   }
 
   for (const [productId, requested] of requestedByProduct) {
-    const stock = await db.query(
+    const result = await db.query(
       `
       SELECT
         COALESCE(s.quantity, 0) AS quantity,
@@ -164,24 +198,28 @@ async function validateWarehouseStock(
       FROM products p
       LEFT JOIN stock s
         ON s.product_id = p.product_id
-        AND s.warehouse_id = $2
+       AND s.warehouse_id = $2
       WHERE p.product_id = $1
       `,
       [productId, warehouseId]
     );
 
-    const available = Number(stock.rows[0]?.quantity || 0);
-    const productName = stock.rows[0]?.name || `Product ${productId}`;
+    if (result.rows.length === 0) {
+      throw new ApiError(`Product ${productId} was not found.`);
+    }
+
+    const available = Number(result.rows[0].quantity);
+    const productName = result.rows[0].name;
 
     if (requested > available) {
-      throw new Error(
+      throw new ApiError(
         `${productName}: ${requested} requested, but only ${available} available in the selected warehouse.`
       );
     }
   }
 }
 
-// Save products and calculate order total.
+// SAVE ORDER ITEMS AND CALCULATE TOTAL IN POSTGRESQL
 async function saveItems(
   db: PoolClient,
   orderId: number,
@@ -194,8 +232,6 @@ async function saveItems(
     `,
     [orderId]
   );
-
-  let total = 0;
 
   for (const item of items) {
     await db.query(
@@ -211,9 +247,21 @@ async function saveItems(
         item.unitPrice,
       ]
     );
-
-    total += item.quantity * item.unitPrice;
   }
+
+  const totalResult = await db.query(
+    `
+    SELECT COALESCE(
+      SUM(quantity * unit_price),
+      0
+    ) AS total
+    FROM sales_order_items
+    WHERE sales_order_id = $1
+    `,
+    [orderId]
+  );
+
+  const total = Number(totalResult.rows[0].total);
 
   await db.query(
     `
@@ -227,7 +275,7 @@ async function saveItems(
   return total;
 }
 
-// Deduct warehouse stock when completing an order.
+// DEDUCT STOCK WHEN A SALES ORDER IS COMPLETED
 async function completeOrder(
   db: PoolClient,
   orderId: number,
@@ -249,14 +297,14 @@ async function completeOrder(
     [orderId]
   );
 
-  if (!items.rowCount) {
-    throw new Error("This sales order has no products.");
+  if (items.rows.length === 0) {
+    throw new ApiError("This sales order has no products.");
   }
 
   for (const item of items.rows) {
     const requested = Number(item.quantity);
 
-    // Lock the stock record to prevent concurrent deductions.
+    // Lock stock before checking and deducting.
     const stock = await db.query(
       `
       SELECT quantity
@@ -271,12 +319,13 @@ async function completeOrder(
     const available = Number(stock.rows[0]?.quantity ?? 0);
 
     if (available < requested) {
-      throw new Error(
+      throw new ApiError(
         `${item.product_name}: ${requested} requested, but only ${available} available.`
       );
     }
 
-    await db.query(
+    // Atomic deduction with an additional safety condition.
+    const update = await db.query(
       `
       UPDATE stock
       SET
@@ -284,21 +333,28 @@ async function completeOrder(
         updated_at = NOW()
       WHERE product_id = $2
         AND warehouse_id = $3
+        AND quantity >= $1
+      RETURNING quantity
       `,
       [requested, item.product_id, warehouseId]
     );
 
+    if (update.rows.length === 0) {
+      throw new ApiError(
+        `Stock deduction failed for ${item.product_name}. Please try again.`
+      );
+    }
+
     await db.query(
       `
-      INSERT INTO stock_movements
-        (
-          product_id,
-          warehouse_id,
-          movement_type,
-          quantity_change,
-          reference,
-          notes
-        )
+      INSERT INTO stock_movements (
+        product_id,
+        warehouse_id,
+        movement_type,
+        quantity_change,
+        reference,
+        notes
+      )
       VALUES ($1, $2, 'OUT', $3, $4, $5)
       `,
       [
@@ -324,7 +380,7 @@ router.get("/", async (_req: Request, res: Response) => {
     );
 
     const orders = await Promise.all(
-      result.rows.map((row: any) =>
+      result.rows.map((row) =>
         getOrder(Number(row.sales_order_id))
       )
     );
@@ -342,6 +398,7 @@ router.get("/", async (_req: Request, res: Response) => {
 // CREATE SALES ORDER
 router.post("/", async (req: Request, res: Response) => {
   const db = await pool.connect();
+  let transactionActive = false;
 
   try {
     const {
@@ -357,17 +414,14 @@ router.post("/", async (req: Request, res: Response) => {
       String(customerEmail || "").trim().toLowerCase() || null;
     const warehouse = Number(warehouseId);
 
-    if (
-      !name ||
-      !Number.isInteger(warehouse) ||
-      warehouse <= 0
-    ) {
-      return res.status(400).json({
-        message: "Customer name and a valid warehouse are required.",
-      });
+    if (!name || !Number.isInteger(warehouse) || warehouse <= 0) {
+      throw new ApiError(
+        "Customer name and a valid warehouse are required."
+      );
     }
 
     await db.query("BEGIN");
+    transactionActive = true;
 
     const warehouseResult = await db.query(
       `
@@ -378,36 +432,41 @@ router.post("/", async (req: Request, res: Response) => {
       [warehouse]
     );
 
-    if (!warehouseResult.rowCount) {
-      throw new Error("Selected warehouse does not exist.");
+    if (warehouseResult.rows.length === 0) {
+      throw new ApiError("Selected warehouse does not exist.");
     }
 
     const prepared = await prepareItems(db, items);
 
-    // Validate stock before creating the order.
     await validateWarehouseStock(db, warehouse, prepared);
 
-    // Create or update customer.
+    // Find or create the customer.
     const customerResult = await db.query(
       `
-      INSERT INTO customers(name, email)
-      VALUES($1, $2)
-      ON CONFLICT(email)
+      INSERT INTO customers (name, email)
+      VALUES ($1, $2)
+      ON CONFLICT (email)
       DO UPDATE SET name = EXCLUDED.name
       RETURNING customer_id
       `,
       [name, email]
     );
 
-    // Create sales order.
+    const customerId = Number(customerResult.rows[0].customer_id);
+
     const orderResult = await db.query(
       `
-      INSERT INTO sales_orders
-        (customer_id, warehouse_id, status, order_date, notes)
-      VALUES($1, $2, 'Pending', NOW(), $3)
+      INSERT INTO sales_orders (
+        customer_id,
+        warehouse_id,
+        status,
+        order_date,
+        notes
+      )
+      VALUES ($1, $2, 'Pending', NOW(), $3)
       RETURNING sales_order_id
       `,
-      [customerResult.rows[0].customer_id, warehouse, notes || null]
+      [customerId, warehouse, getOptionalText(notes)]
     );
 
     const id = Number(orderResult.rows[0].sales_order_id);
@@ -415,15 +474,18 @@ router.post("/", async (req: Request, res: Response) => {
     await saveItems(db, id, prepared);
 
     await db.query("COMMIT");
+    transactionActive = false;
 
     res.status(201).json(await getOrder(id));
-  } catch (error: any) {
-    await db.query("ROLLBACK");
+  } catch (error) {
+    await rollback(db, transactionActive);
 
     console.error("Create sales order error:", error);
 
-    res.status(400).json({
-      message: error.message || "Could not create sales order.",
+    const status = error instanceof ApiError ? error.statusCode : 500;
+
+    res.status(status).json({
+      message: getErrorMessage(error),
     });
   } finally {
     db.release();
@@ -433,17 +495,17 @@ router.post("/", async (req: Request, res: Response) => {
 // UPDATE SALES ORDER
 router.put("/:id", async (req: Request, res: Response) => {
   const db = await pool.connect();
+  let transactionActive = false;
 
   try {
     const id = Number(req.params.id);
 
     if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({
-        message: "Invalid sales order ID.",
-      });
+      throw new ApiError("Invalid sales order ID.");
     }
 
     await db.query("BEGIN");
+    transactionActive = true;
 
     const existing = await db.query(
       `
@@ -458,22 +520,22 @@ router.put("/:id", async (req: Request, res: Response) => {
       [id]
     );
 
-    if (!existing.rowCount) {
-      throw new Error("Sales order not found.");
+    if (existing.rows.length === 0) {
+      throw new ApiError("Sales order not found.", 404);
     }
 
     const old = existing.rows[0];
 
-    // STATUS UPDATE
+    // UPDATE ORDER STATUS
     if (req.body.status !== undefined) {
       const status = req.body.status;
 
       if (!VALID_STATUSES.includes(status)) {
-        throw new Error("Invalid sales order status.");
+        throw new ApiError("Invalid sales order status.");
       }
 
       if (old.status !== "Pending") {
-        throw new Error(
+        throw new ApiError(
           "Only pending orders can change status."
         );
       }
@@ -496,13 +558,15 @@ router.put("/:id", async (req: Request, res: Response) => {
       );
 
       await db.query("COMMIT");
+      transactionActive = false;
 
-      return res.json(await getOrder(id));
+      res.json(await getOrder(id));
+      return;
     }
 
-    // EDITING IS ONLY ALLOWED FOR PENDING ORDERS.
+    // ONLY PENDING ORDERS CAN BE EDITED.
     if (old.status !== "Pending") {
-      throw new Error(
+      throw new ApiError(
         "Only pending sales orders can be edited."
       );
     }
@@ -515,12 +579,8 @@ router.put("/:id", async (req: Request, res: Response) => {
 
     const warehouse = Number(req.body.warehouseId);
 
-    if (
-      !name ||
-      !Number.isInteger(warehouse) ||
-      warehouse <= 0
-    ) {
-      throw new Error(
+    if (!name || !Number.isInteger(warehouse) || warehouse <= 0) {
+      throw new ApiError(
         "Customer name and warehouse are required."
       );
     }
@@ -534,13 +594,12 @@ router.put("/:id", async (req: Request, res: Response) => {
       [warehouse]
     );
 
-    if (!warehouseResult.rowCount) {
-      throw new Error("Selected warehouse does not exist.");
+    if (warehouseResult.rows.length === 0) {
+      throw new ApiError("Selected warehouse does not exist.");
     }
 
     const prepared = await prepareItems(db, req.body.items);
 
-    // Validate availability in the newly selected warehouse.
     await validateWarehouseStock(db, warehouse, prepared);
 
     await db.query(
@@ -555,25 +614,29 @@ router.put("/:id", async (req: Request, res: Response) => {
     await db.query(
       `
       UPDATE sales_orders
-      SET warehouse_id = $1,
-          notes = $2
+      SET
+        warehouse_id = $1,
+        notes = $2
       WHERE sales_order_id = $3
       `,
-      [warehouse, req.body.notes || null, id]
+      [warehouse, getOptionalText(req.body.notes), id]
     );
 
     await saveItems(db, id, prepared);
 
     await db.query("COMMIT");
+    transactionActive = false;
 
     res.json(await getOrder(id));
-  } catch (error: any) {
-    await db.query("ROLLBACK");
+  } catch (error) {
+    await rollback(db, transactionActive);
 
     console.error("Update sales order error:", error);
 
-    res.status(400).json({
-      message: error.message || "Could not update sales order.",
+    const status = error instanceof ApiError ? error.statusCode : 500;
+
+    res.status(status).json({
+      message: getErrorMessage(error),
     });
   } finally {
     db.release();
@@ -586,9 +649,7 @@ router.delete("/:id", async (req: Request, res: Response) => {
     const id = Number(req.params.id);
 
     if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({
-        message: "Invalid sales order ID.",
-      });
+      throw new ApiError("Invalid sales order ID.");
     }
 
     const result = await pool.query(
@@ -601,7 +662,7 @@ router.delete("/:id", async (req: Request, res: Response) => {
       [id]
     );
 
-    if (!result.rowCount) {
+    if (result.rows.length === 0) {
       return res.status(409).json({
         message: "Only pending sales orders can be deleted.",
       });
@@ -613,8 +674,10 @@ router.delete("/:id", async (req: Request, res: Response) => {
   } catch (error) {
     console.error("Delete sales order error:", error);
 
-    res.status(500).json({
-      message: "Could not delete sales order.",
+    const status = error instanceof ApiError ? error.statusCode : 500;
+
+    res.status(status).json({
+      message: getErrorMessage(error),
     });
   }
 });
