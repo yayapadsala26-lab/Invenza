@@ -193,8 +193,6 @@ CREATE TABLE purchase_orders (
     CONSTRAINT chk_purchase_orders_total
         CHECK (total_amount >= 0),
 
-    CONSTRAINT chk_purchase_orders_expected_date
-        CHECK (expected_date >= order_date::date)
 );
 
 -- 10. PURCHASE ORDER ITEMS
