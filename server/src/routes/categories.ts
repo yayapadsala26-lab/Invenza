@@ -1,8 +1,18 @@
 
 import { Router, Request, Response } from "express";
 import pool from "../config/db";
+import { getDatabaseError } from "../lib/error";
 
 const router = Router();
+
+interface CategoryBody {
+  name?: unknown;
+  description?: unknown;
+}
+
+function getOptionalDescription(value: unknown): string | null {
+  return typeof value === "string" ? value.trim() || null : null;
+}
 
 // GET all categories
 router.get("/", async (_req: Request, res: Response) => {
@@ -20,10 +30,14 @@ router.get("/", async (_req: Request, res: Response) => {
       ORDER BY c.name ASC
     `);
 
-    res.json({ success: true, data: result.rows });
-  } catch (error) {
+    return res.json({
+      success: true,
+      data: result.rows,
+    });
+  } catch (error: unknown) {
     console.error("Get categories error:", error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       message: "Unable to load categories.",
     });
@@ -32,30 +46,40 @@ router.get("/", async (_req: Request, res: Response) => {
 
 // CREATE category
 router.post("/", async (req: Request, res: Response) => {
+  const body = req.body as CategoryBody;
+
+  if (typeof body.name !== "string" || !body.name.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: "Category name is required.",
+    });
+  }
+
   try {
-    const { name, description } = req.body;
-
-    if (typeof name !== "string" || !name.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Category name is required.",
-      });
-    }
-
     const result = await pool.query(
-      `INSERT INTO categories (name, description)
-       VALUES ($1, $2)
-       RETURNING category_id AS id, name, description`,
-      [name.trim(), typeof description === "string" ? description.trim() || null : null]
+      `
+        INSERT INTO categories (name, description)
+        VALUES ($1, $2)
+        RETURNING
+          category_id AS id,
+          name,
+          description
+      `,
+      [
+        body.name.trim(),
+        getOptionalDescription(body.description),
+      ]
     );
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Category created successfully.",
       data: result.rows[0],
     });
-  } catch (error: any) {
-    if (error.code === "23505") {
+  } catch (error: unknown) {
+    const databaseError = getDatabaseError(error);
+
+    if (databaseError?.code === "23505") {
       return res.status(409).json({
         success: false,
         message: "A category with this name already exists.",
@@ -63,7 +87,8 @@ router.post("/", async (req: Request, res: Response) => {
     }
 
     console.error("Create category error:", error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       message: "Unable to create category.",
     });
@@ -72,33 +97,39 @@ router.post("/", async (req: Request, res: Response) => {
 
 // UPDATE category
 router.put("/:id", async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const body = req.body as CategoryBody;
+
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid category ID.",
+    });
+  }
+
+  if (typeof body.name !== "string" || !body.name.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: "Category name is required.",
+    });
+  }
+
   try {
-    const id = Number(req.params.id);
-    const { name, description } = req.body;
-
-    if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid category ID.",
-      });
-    }
-
-    if (typeof name !== "string" || !name.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Category name is required.",
-      });
-    }
-
     const result = await pool.query(
-      `UPDATE categories
-       SET name = $1,
-           description = $2
-       WHERE category_id = $3
-       RETURNING category_id AS id, name, description`,
+      `
+        UPDATE categories
+        SET
+          name = $1,
+          description = $2
+        WHERE category_id = $3
+        RETURNING
+          category_id AS id,
+          name,
+          description
+      `,
       [
-        name.trim(),
-        typeof description === "string" ? description.trim() || null : null,
+        body.name.trim(),
+        getOptionalDescription(body.description),
         id,
       ]
     );
@@ -110,13 +141,15 @@ router.put("/:id", async (req: Request, res: Response) => {
       });
     }
 
-    res.json({
+    return res.json({
       success: true,
       message: "Category updated successfully.",
       data: result.rows[0],
     });
-  } catch (error: any) {
-    if (error.code === "23505") {
+  } catch (error: unknown) {
+    const databaseError = getDatabaseError(error);
+
+    if (databaseError?.code === "23505") {
       return res.status(409).json({
         success: false,
         message: "A category with this name already exists.",
@@ -124,7 +157,8 @@ router.put("/:id", async (req: Request, res: Response) => {
     }
 
     console.error("Update category error:", error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       message: "Unable to update category.",
     });
@@ -133,20 +167,22 @@ router.put("/:id", async (req: Request, res: Response) => {
 
 // DELETE category
 router.delete("/:id", async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid category ID.",
+    });
+  }
+
   try {
-    const id = Number(req.params.id);
-
-    if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid category ID.",
-      });
-    }
-
     const result = await pool.query(
-      `DELETE FROM categories
-       WHERE category_id = $1
-       RETURNING category_id`,
+      `
+        DELETE FROM categories
+        WHERE category_id = $1
+        RETURNING category_id
+      `,
       [id]
     );
 
@@ -157,12 +193,14 @@ router.delete("/:id", async (req: Request, res: Response) => {
       });
     }
 
-    res.json({
+    return res.json({
       success: true,
       message: "Category deleted successfully.",
     });
-  } catch (error: any) {
-    if (error.code === "23503") {
+  } catch (error: unknown) {
+    const databaseError = getDatabaseError(error);
+
+    if (databaseError?.code === "23503") {
       return res.status(409).json({
         success: false,
         message: "This category is assigned to products and cannot be deleted.",
@@ -170,7 +208,8 @@ router.delete("/:id", async (req: Request, res: Response) => {
     }
 
     console.error("Delete category error:", error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       message: "Unable to delete category.",
     });

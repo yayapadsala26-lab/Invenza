@@ -1,25 +1,66 @@
 
-import { Router } from "express";
+import { Router, Request, Response } from "express";
 import pool from "../config/db";
+import { getDatabaseError, getErrorMessage } from "../lib/error";
 
 const router = Router();
+
+interface ProductBody {
+  sku?: unknown;
+  name?: unknown;
+  category?: unknown;
+  price?: unknown;
+  stock?: unknown;
+  reorderLevel?: unknown;
+  warehouseId?: unknown;
+}
+
+interface ProductRow {
+  id: number;
+  sku: string;
+  name: string;
+  category: string;
+  price: number | string;
+  stock: number | string;
+  reorderLevel: number | string;
+}
+
+interface StockRow {
+  warehouse_id: number | string;
+  quantity: number | string;
+}
+
+interface WarehouseRow {
+  warehouse_id: number | string;
+}
+
+interface SummaryRow {
+  total_products: number | string;
+  total_stock: number | string;
+  low_stock: number | string;
+  out_of_stock: number | string;
+  total_value: number | string;
+}
 
 const toNumber = (value: unknown, fallback = 0): number => {
   const result = Number(value);
   return Number.isFinite(result) ? result : fallback;
 };
 
-const isPositiveInteger = (value: number) =>
+const isPositiveInteger = (value: number): boolean =>
   Number.isInteger(value) && value > 0;
 
-const isNonNegativeInteger = (value: number) =>
+const isNonNegativeInteger = (value: number): boolean =>
   Number.isInteger(value) && value >= 0;
 
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
+
 // GET all products with pagination, search and inventory summary
-router.get("/", async (req, res) => {
+router.get("/", async (req: Request, res: Response) => {
   try {
     const searchText = String(req.query.search ?? "").trim();
-    const search = `%${searchText}%`;
+    const search = searchText ? `%${searchText}%` : "%%";
 
     const pageSize = Math.min(
       100,
@@ -32,13 +73,15 @@ router.get("/", async (req, res) => {
     );
 
     const where = `
-      ($1 = '%%'
+      (
+        $1 = '%%'
         OR p.sku ILIKE $1
         OR p.name ILIKE $1
-        OR COALESCE(cat.name, 'Uncategorized') ILIKE $1)
+        OR COALESCE(cat.name, 'Uncategorized') ILIKE $1
+      )
     `;
 
-    const count = await pool.query(
+    const countResult = await pool.query<{ total: number }>(
       `
         SELECT COUNT(*)::int AS total
         FROM products p
@@ -49,13 +92,13 @@ router.get("/", async (req, res) => {
       [search]
     );
 
-    const totalItems = Number(count.rows[0].total);
+    const totalItems = Number(countResult.rows[0]?.total ?? 0);
     const totalPages = Math.ceil(totalItems / pageSize);
     const page = totalPages
       ? Math.min(requestedPage, totalPages)
       : 1;
 
-    const data = await pool.query(
+    const dataResult = await pool.query<ProductRow>(
       `
         SELECT
           p.product_id AS id,
@@ -78,7 +121,7 @@ router.get("/", async (req, res) => {
       [search, pageSize, (page - 1) * pageSize]
     );
 
-    const summary = await pool.query(`
+    const summaryResult = await pool.query<SummaryRow>(`
       SELECT
         COUNT(*)::int AS total_products,
         COALESCE(SUM(qty), 0)::int AS total_stock,
@@ -102,13 +145,14 @@ router.get("/", async (req, res) => {
       ) inventory
     `);
 
-    const x = summary.rows[0];
+    const summary = summaryResult.rows[0];
 
-    res.json({
-      data: data.rows.map((product: any) => ({
+    return res.json({
+      data: dataResult.rows.map((product) => ({
         ...product,
         price: toNumber(product.price),
         stock: toNumber(product.stock),
+        reorderLevel: toNumber(product.reorderLevel),
       })),
       pagination: {
         page,
@@ -117,49 +161,46 @@ router.get("/", async (req, res) => {
         totalPages,
       },
       summary: {
-        totalProducts: toNumber(x.total_products),
-        totalStock: toNumber(x.total_stock),
-        lowStock: toNumber(x.low_stock),
-        outOfStock: toNumber(x.out_of_stock),
-        totalValue: toNumber(x.total_value),
+        totalProducts: toNumber(summary?.total_products),
+        totalStock: toNumber(summary?.total_stock),
+        lowStock: toNumber(summary?.low_stock),
+        outOfStock: toNumber(summary?.out_of_stock),
+        totalValue: toNumber(summary?.total_value),
       },
     });
-  } catch (error) {
+  } catch (error: unknown) {
     console.error("Fetch products error:", error);
-    res.status(500).json({
+
+    return res.status(500).json({
       message: "Failed to fetch products.",
     });
   }
 });
 
 // CREATE product
-router.post("/", async (req, res) => {
-  const {
-    sku,
-    name,
-    category,
-    price,
-    stock = 0,
-    reorderLevel = 10,
-    warehouseId,
-  } = req.body;
+router.post("/", async (req: Request, res: Response) => {
+  const body = req.body as ProductBody;
 
-  const productPrice = toNumber(price, -1);
-  const quantity = toNumber(stock, -1);
-  const reorder = toNumber(reorderLevel, -1);
+  const sku = body.sku;
+  const name = body.name;
+  const category = body.category;
+
+  const productPrice = toNumber(body.price, -1);
+  const quantity = toNumber(body.stock ?? 0, -1);
+  const reorder = toNumber(body.reorderLevel ?? 10, -1);
 
   if (
-    ![sku, name, category].every(
-      (value) => typeof value === "string" && value.trim()
-    ) ||
-    productPrice <= 0||
+    !isNonEmptyString(sku) ||
+    !isNonEmptyString(name) ||
+    !isNonEmptyString(category) ||
     !Number.isFinite(productPrice) ||
+    productPrice <= 0 ||
     !isNonNegativeInteger(quantity) ||
     !isNonNegativeInteger(reorder)
   ) {
     return res.status(400).json({
       message:
-        "Provide a valid SKU, name, category, price, stock and reorder level.",
+        "Provide a valid SKU, name, category, positive price, non-negative stock and reorder level.",
     });
   }
 
@@ -168,7 +209,7 @@ router.post("/", async (req, res) => {
   try {
     await client.query("BEGIN");
 
-    const categoryResult = await client.query(
+    const categoryResult = await client.query<{ category_id: number }>(
       `
         INSERT INTO categories (name)
         VALUES ($1)
@@ -179,7 +220,12 @@ router.post("/", async (req, res) => {
       [category.trim()]
     );
 
-    const productResult = await client.query(
+    const productResult = await client.query<{
+      id: number;
+      sku: string;
+      name: string;
+      price: number | string;
+    }>(
       `
         INSERT INTO products (
           sku,
@@ -209,31 +255,35 @@ router.post("/", async (req, res) => {
     if (quantity > 0) {
       let selectedWarehouseId: number;
 
-      if (warehouseId !== undefined && warehouseId !== null && warehouseId !== "") {
-        selectedWarehouseId = toNumber(warehouseId, -1);
+      if (
+        body.warehouseId !== undefined &&
+        body.warehouseId !== null &&
+        body.warehouseId !== ""
+      ) {
+        selectedWarehouseId = toNumber(body.warehouseId, -1);
 
         if (!isPositiveInteger(selectedWarehouseId)) {
           throw new Error("Invalid warehouse selected.");
         }
       } else {
-        const warehouseResult = await client.query(`
+        const warehouseResult = await client.query<WarehouseRow>(`
           SELECT warehouse_id
           FROM warehouses
           ORDER BY warehouse_id
           LIMIT 1
         `);
 
-        selectedWarehouseId =
-          warehouseResult.rows[0]?.warehouse_id;
-      }
-
-      if (!selectedWarehouseId) {
-        throw new Error(
-          "Create a warehouse before adding opening stock."
+        selectedWarehouseId = toNumber(
+          warehouseResult.rows[0]?.warehouse_id,
+          0
         );
       }
 
-      const warehouseCheck = await client.query(
+      if (!selectedWarehouseId) {
+        throw new Error("Create a warehouse before adding opening stock.");
+      }
+
+      const warehouseCheck = await client.query<WarehouseRow>(
         `
           SELECT warehouse_id
           FROM warehouses
@@ -242,7 +292,7 @@ router.post("/", async (req, res) => {
         [selectedWarehouseId]
       );
 
-      if (!warehouseCheck.rowCount) {
+      if (warehouseCheck.rowCount === 0) {
         throw new Error("Selected warehouse was not found.");
       }
 
@@ -276,26 +326,34 @@ router.post("/", async (req, res) => {
 
     await client.query("COMMIT");
 
-    res.status(201).json({
+    return res.status(201).json({
       ...productResult.rows[0],
       price: productPrice,
       category: category.trim(),
       stock: quantity,
       reorderLevel: reorder,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     await client.query("ROLLBACK");
+
+    const databaseError = getDatabaseError(error);
 
     console.error("Create product error:", error);
 
-    if (error.code === "23505") {
+    if (databaseError?.code === "23505") {
       return res.status(409).json({
         message: "SKU already exists.",
       });
     }
 
-    res.status(400).json({
-      message: error.message || "Failed to create product.",
+    if (databaseError?.code === "23514") {
+      return res.status(400).json({
+        message: "Product details violate a database constraint.",
+      });
+    }
+
+    return res.status(400).json({
+      message: getErrorMessage(error),
     });
   } finally {
     client.release();
@@ -303,17 +361,16 @@ router.post("/", async (req, res) => {
 });
 
 // UPDATE product
-router.put("/:sku", async (req, res) => {
-  const { name, category, price, stock, reorderLevel } = req.body;
+router.put("/:sku", async (req: Request, res: Response) => {
+  const body = req.body as ProductBody;
 
-  const productPrice = toNumber(price, -1);
-  const reorder = toNumber(reorderLevel, 10);
+  const { name, category } = body;
+  const productPrice = toNumber(body.price, -1);
+  const reorder = toNumber(body.reorderLevel ?? 10, -1);
 
   if (
-    typeof name !== "string" ||
-    !name.trim() ||
-    typeof category !== "string" ||
-    !category.trim() ||
+    !isNonEmptyString(name) ||
+    !isNonEmptyString(category) ||
     !Number.isFinite(productPrice) ||
     productPrice <= 0 ||
     !isNonNegativeInteger(reorder)
@@ -324,7 +381,9 @@ router.put("/:sku", async (req, res) => {
   }
 
   const requestedStock =
-    stock === undefined ? undefined : toNumber(stock, -1);
+    body.stock === undefined
+      ? undefined
+      : toNumber(body.stock, -1);
 
   if (
     requestedStock !== undefined &&
@@ -340,7 +399,7 @@ router.put("/:sku", async (req, res) => {
   try {
     await client.query("BEGIN");
 
-    const categoryResult = await client.query(
+    const categoryResult = await client.query<{ category_id: number }>(
       `
         INSERT INTO categories (name)
         VALUES ($1)
@@ -351,7 +410,12 @@ router.put("/:sku", async (req, res) => {
       [category.trim()]
     );
 
-    const updateResult = await client.query(
+    const updateResult = await client.query<{
+      id: number;
+      sku: string;
+      name: string;
+      price: number | string;
+    }>(
       `
         UPDATE products
         SET
@@ -376,8 +440,9 @@ router.put("/:sku", async (req, res) => {
       ]
     );
 
-    if (!updateResult.rowCount) {
+    if (updateResult.rowCount === 0) {
       await client.query("ROLLBACK");
+
       return res.status(404).json({
         message: "Product not found.",
       });
@@ -385,9 +450,8 @@ router.put("/:sku", async (req, res) => {
 
     const product = updateResult.rows[0];
 
-    // Update total stock safely across all warehouses.
     if (requestedStock !== undefined) {
-      const stockResult = await client.query(
+      const stockResult = await client.query<StockRow>(
         `
           SELECT warehouse_id, quantity
           FROM stock
@@ -398,51 +462,52 @@ router.put("/:sku", async (req, res) => {
         [product.id]
       );
 
-      const stockRows = stockResult.rows.map((row: any) => ({
+      const stockRows = stockResult.rows.map((row) => ({
         warehouseId: Number(row.warehouse_id),
         quantity: Number(row.quantity),
       }));
 
       const currentTotal = stockRows.reduce(
-        (total: number, row: any) => total + row.quantity,
+        (total, row) => total + row.quantity,
         0
       );
 
-      let difference = requestedStock - currentTotal;
+      const difference = requestedStock - currentTotal;
 
-      // Increase stock in the first existing warehouse.
       if (difference > 0) {
         let targetWarehouseId = stockRows[0]?.warehouseId;
 
-        // If no stock row exists, use the first available warehouse.
         if (!targetWarehouseId) {
-          const warehouseResult = await client.query(`
+          const warehouseResult = await client.query<WarehouseRow>(`
             SELECT warehouse_id
             FROM warehouses
             ORDER BY warehouse_id
             LIMIT 1
           `);
 
-          targetWarehouseId =
-            warehouseResult.rows[0]?.warehouse_id;
-        }
-
-        if (!targetWarehouseId) {
-          throw new Error(
-            "Create a warehouse before adding stock."
+          targetWarehouseId = toNumber(
+            warehouseResult.rows[0]?.warehouse_id,
+            0
           );
         }
 
+        if (!targetWarehouseId) {
+          throw new Error("Create a warehouse before adding stock.");
+        }
+
         const existingRow = stockRows.find(
-          (row: any) => row.warehouseId === targetWarehouseId
+          (row) => row.warehouseId === targetWarehouseId
         );
 
         if (existingRow) {
           await client.query(
             `
               UPDATE stock
-              SET quantity = quantity + $1, updated_at = NOW()
-              WHERE product_id = $2 AND warehouse_id = $3
+              SET
+                quantity = quantity + $1,
+                updated_at = NOW()
+              WHERE product_id = $2
+                AND warehouse_id = $3
             `,
             [difference, product.id, targetWarehouseId]
           );
@@ -470,13 +535,15 @@ router.put("/:sku", async (req, res) => {
               reference,
               notes
             )
-            VALUES ($1, $2, 'ADJUST', $3, 'PRODUCT_EDIT', 'Product stock edited')
+            VALUES (
+              $1, $2, 'ADJUST', $3,
+              'PRODUCT_EDIT', 'Product stock edited'
+            )
           `,
           [product.id, targetWarehouseId, difference]
         );
       }
 
-      // Reduce stock across warehouses without making any quantity negative.
       if (difference < 0) {
         let remainingToRemove = Math.abs(difference);
 
@@ -493,8 +560,11 @@ router.put("/:sku", async (req, res) => {
           await client.query(
             `
               UPDATE stock
-              SET quantity = quantity - $1, updated_at = NOW()
-              WHERE product_id = $2 AND warehouse_id = $3
+              SET
+                quantity = quantity - $1,
+                updated_at = NOW()
+              WHERE product_id = $2
+                AND warehouse_id = $3
             `,
             [
               amountToRemove,
@@ -513,7 +583,10 @@ router.put("/:sku", async (req, res) => {
                 reference,
                 notes
               )
-              VALUES ($1, $2, 'ADJUST', $3, 'PRODUCT_EDIT', 'Product stock edited')
+              VALUES (
+                $1, $2, 'ADJUST', $3,
+                'PRODUCT_EDIT', 'Product stock edited'
+              )
             `,
             [
               product.id,
@@ -533,7 +606,7 @@ router.put("/:sku", async (req, res) => {
       }
     }
 
-    const totalResult = await client.query(
+    const totalResult = await client.query<{ stock: number | string }>(
       `
         SELECT COALESCE(SUM(quantity), 0)::int AS stock
         FROM stock
@@ -544,23 +617,34 @@ router.put("/:sku", async (req, res) => {
 
     await client.query("COMMIT");
 
-    res.json({
+    return res.json({
       ...product,
       price: productPrice,
       category: category.trim(),
       stock: Number(totalResult.rows[0].stock),
       reorderLevel: reorder,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     await client.query("ROLLBACK");
+
+    const databaseError = getDatabaseError(error);
 
     console.error("Update product error:", error);
 
-    res.status(error.code === "23505" ? 409 : 400).json({
-      message:
-        error.code === "23505"
-          ? "A product with this information already exists."
-          : error.message || "Failed to update product.",
+    if (databaseError?.code === "23505") {
+      return res.status(409).json({
+        message: "A product with this information already exists.",
+      });
+    }
+
+    if (databaseError?.code === "23514") {
+      return res.status(400).json({
+        message: "Product details violate a database constraint.",
+      });
+    }
+
+    return res.status(400).json({
+      message: getErrorMessage(error),
     });
   } finally {
     client.release();
@@ -568,7 +652,7 @@ router.put("/:sku", async (req, res) => {
 });
 
 // DELETE product
-router.delete("/:sku", async (req, res) => {
+router.delete("/:sku", async (req: Request, res: Response) => {
   try {
     const result = await pool.query(
       `
@@ -579,23 +663,29 @@ router.delete("/:sku", async (req, res) => {
       [req.params.sku]
     );
 
-    if (!result.rowCount) {
+    if (result.rowCount === 0) {
       return res.status(404).json({
         message: "Product not found.",
       });
     }
 
-    res.json({
+    return res.json({
       message: "Product deleted successfully.",
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
+    const databaseError = getDatabaseError(error);
+
     console.error("Delete product error:", error);
 
-    res.status(error.code === "23503" ? 409 : 500).json({
-      message:
-        error.code === "23503"
-          ? "Product has order or movement history and cannot be deleted."
-          : "Failed to delete product.",
+    if (databaseError?.code === "23503") {
+      return res.status(409).json({
+        message:
+          "Product has order or movement history and cannot be deleted.",
+      });
+    }
+
+    return res.status(500).json({
+      message: "Failed to delete product.",
     });
   }
 });
