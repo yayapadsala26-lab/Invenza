@@ -1,4 +1,9 @@
-
+import {
+  toApiRecord,
+  toApiRows,
+  apiString,
+  apiNumber,
+} from "../types/api";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Plus,
@@ -64,10 +69,21 @@ const emptyForm = {
   notes: "",
 };
 
-const asArray = (value: any): any[] => {
-  if (Array.isArray(value)) return value;
-  if (Array.isArray(value?.data)) return value.data;
-  if (Array.isArray(value?.rows)) return value.rows;
+const asArray = (value: unknown) => {
+  const root = toApiRecord(value);
+
+  if (Array.isArray(value)) {
+    return toApiRows(value);
+  }
+
+  if (Array.isArray(root.data)) {
+    return toApiRows(root.data);
+  }
+
+  if (Array.isArray(root.rows)) {
+    return toApiRows(root.rows);
+  }
+
   return [];
 };
 

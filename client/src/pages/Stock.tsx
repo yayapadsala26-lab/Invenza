@@ -1,3 +1,9 @@
+import {
+  toApiRecord,
+  toApiRows,
+  apiString,
+  apiNumber,
+} from "../types/api";
 
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -87,33 +93,43 @@ function readLegacyStock(key: string): LegacyStockItem[] {
   }
 }
 
-function normalizeProducts(data: any): Product[] {
+function normalizeProducts(data: unknown): Product[] {
+  const root = toApiRecord(data);
+
   const rows = Array.isArray(data)
-    ? data
-    : Array.isArray(data?.data)
-      ? data.data
-      : Array.isArray(data?.products)
-        ? data.products
+    ? toApiRows(data)
+    : Array.isArray(root.data)
+      ? toApiRows(root.data)
+      : Array.isArray(root.products)
+        ? toApiRows(root.products)
         : [];
 
-  return rows.map((item: any) => ({
-    sku: String(item.sku ?? ""),
-    name: String(item.name ?? item.productName ?? "Unnamed product"),
-    category: String(item.category ?? item.categoryName ?? ""),
-    price: Number(item.price ?? item.unit_price ?? 0),
-    stock: Number(item.stock ?? item.totalStock ?? 0),
+  return rows.map((item) => ({
+    sku: apiString(item.sku),
+    name: apiString(
+      item.name ?? item.productName,
+      "Unnamed product"
+    ),
+    category: apiString(
+      item.category ?? item.categoryName
+    ),
+    price: apiNumber(item.price ?? item.unit_price),
+    stock: apiNumber(item.stock ?? item.totalStock),
   }));
 }
 
-function normalizeWarehouses(data: any): WarehouseItem[] {
-  if (!Array.isArray(data)) return [];
-
-  return data.map((item: any) => ({
-    id: Number(item.id ?? item.warehouse_id),
-    name: String(item.name ?? item.warehouseName ?? "Unnamed warehouse"),
-    city: item.city ?? null,
+function normalizeWarehouses(data: unknown): WarehouseItem[] {
+  return toApiRows(data).map((item) => ({
+    id: apiNumber(item.id ?? item.warehouse_id),
+    name: apiString(
+      item.name ?? item.warehouseName,
+      "Unnamed warehouse"
+    ),
+    city:
+      typeof item.city === "string" ? item.city : null,
   }));
 }
+
 
 export default function Stock() {
   const [stock, setStock] = useState<StockItem[]>([]);

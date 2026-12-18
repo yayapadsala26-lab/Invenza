@@ -152,7 +152,7 @@ router.post("/", async (req, res) => {
     ![sku, name, category].every(
       (value) => typeof value === "string" && value.trim()
     ) ||
-    productPrice < 0 ||
+    productPrice <= 0||
     !Number.isFinite(productPrice) ||
     !isNonNegativeInteger(quantity) ||
     !isNonNegativeInteger(reorder)
@@ -315,7 +315,7 @@ router.put("/:sku", async (req, res) => {
     typeof category !== "string" ||
     !category.trim() ||
     !Number.isFinite(productPrice) ||
-    productPrice < 0 ||
+    productPrice <= 0 ||
     !isNonNegativeInteger(reorder)
   ) {
     return res.status(400).json({
