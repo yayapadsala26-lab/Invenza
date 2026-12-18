@@ -50,19 +50,14 @@ interface ProductsResponse {
   summary: ProductSummary;
 }
 
-const API_URL = "http://localhost:5000/api/products";
-const PAGE_SIZE = 10;
+interface CategoriesResponse {
+  success?: boolean;
+  data: Category[];
+}
 
-const DEFAULT_CATEGORIES: Category[] = [
-  { id: -1, name: "Electronics", description: "Electronic devices and equipment" },
-  { id: -2, name: "Accessories", description: "Computer and mobile accessories" },
-  { id: -3, name: "Furniture", description: "Office and home furniture" },
-  { id: -4, name: "Clothing", description: "Clothing and apparel" },
-  { id: -5, name: "Food & Beverages", description: "Food and drink products" },
-  { id: -6, name: "Stationery", description: "Office and school supplies" },
-  { id: -7, name: "Home & Kitchen", description: "Household and kitchen products" },
-  { id: -8, name: "Other", description: "Other products" },
-];
+const API_URL = "http://localhost:5000/api/products";
+const CATEGORIES_URL = "http://localhost:5000/api/categories";
+const PAGE_SIZE = 10;
 
 const EMPTY_SUMMARY: ProductSummary = {
   totalProducts: 0,
@@ -74,7 +69,8 @@ const EMPTY_SUMMARY: ProductSummary = {
 
 export default function Products() {
   const [products, setProducts] = useState<Product[]>([]);
-  const [categories, setCategories] = useState<Category[]>(DEFAULT_CATEGORIES);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [categoriesLoading, setCategoriesLoading] = useState(false);
 
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -121,27 +117,71 @@ export default function Products() {
 
       const result: ProductsResponse = await response.json();
 
+      if (!Array.isArray(result.data)) {
+        throw new Error("Invalid product data received from the server.");
+      }
+
       setProducts(result.data);
       setPagination(result.pagination);
       setSummary(result.summary);
 
-      // Keep the displayed page in sync with the server.
       if (result.pagination.page !== page) {
         setPage(result.pagination.page);
       }
     } catch (err) {
       console.error(err);
       setPageError(
-        "Unable to load products. Please check that your backend is running."
+        err instanceof Error
+          ? err.message
+          : "Unable to load products. Please check that your backend is running."
       );
     } finally {
       setLoading(false);
     }
   };
 
+  // Load real categories from PostgreSQL.
+  const loadCategories = async () => {
+    try {
+      setCategoriesLoading(true);
+
+      const response = await fetch(CATEGORIES_URL);
+
+      if (!response.ok) {
+        throw new Error("Unable to load product categories.");
+      }
+
+      const result: CategoriesResponse | Category[] = await response.json();
+
+      // The categories API returns { success: true, data: [...] }.
+      const categoryData = Array.isArray(result)
+        ? result
+        : result.data;
+
+      if (!Array.isArray(categoryData)) {
+        throw new Error("Invalid category data received from the server.");
+      }
+
+      setCategories(categoryData);
+    } catch (err) {
+      console.error("Load categories error:", err);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load product categories."
+      );
+    } finally {
+      setCategoriesLoading(false);
+    }
+  };
+
   useEffect(() => {
     void loadProducts();
   }, [search, page]);
+
+  useEffect(() => {
+    void loadCategories();
+  }, []);
 
   const generateSKU = () => {
     const highestNumber = products.reduce((highest, product) => {
@@ -159,8 +199,11 @@ export default function Products() {
     setPrice("");
     setStock("");
     setError("");
-    setCategories(DEFAULT_CATEGORIES);
     setShowForm(true);
+
+    if (categories.length === 0) {
+      void loadCategories();
+    }
   };
 
   const openEditForm = (product: Product) => {
@@ -169,23 +212,17 @@ export default function Products() {
     setCategory(product.category);
     setPrice(String(product.price));
     setStock(String(product.stock));
-
-    const available = [...DEFAULT_CATEGORIES];
-
-    if (!available.some((item) => item.name === product.category)) {
-      available.push({
-        id: -999,
-        name: product.category,
-        description: "Previously assigned category",
-      });
-    }
-
-    setCategories(available);
     setError("");
     setShowForm(true);
+
+    if (categories.length === 0) {
+      void loadCategories();
+    }
   };
 
   const closeForm = () => {
+    if (saving) return;
+
     setShowForm(false);
     setEditingSku(null);
     setName("");
@@ -272,13 +309,19 @@ export default function Products() {
         throw new Error(result.message || "Failed to save product.");
       }
 
-      // Show the first page after adding a product.
+      closeForm();
+
       if (!isEditing) {
         setPage(1);
-      }
 
-      closeForm();
-      await loadProducts();
+        // If already on page 1, the page state will not change,
+        // so explicitly reload the products.
+        if (page === 1) {
+          await loadProducts();
+        }
+      } else {
+        await loadProducts();
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Something went wrong."
@@ -489,7 +532,7 @@ export default function Products() {
                     </td>
 
                     <td className="product-price">
-                      ₹{product.price.toLocaleString("en-IN")}
+                      ₹{Number(product.price).toLocaleString("en-IN")}
                     </td>
 
                     <td>{product.stock}</td>
@@ -624,6 +667,7 @@ export default function Products() {
                 onClick={closeForm}
                 aria-label="Close form"
                 type="button"
+                disabled={saving}
               >
                 <X size={20} />
               </button>
@@ -659,18 +703,28 @@ export default function Products() {
                     setError("");
                   }}
                   required
+                  disabled={categoriesLoading}
                 >
-                  <option value="">Select a category</option>
+                  <option value="">
+                    {categoriesLoading
+                      ? "Loading categories..."
+                      : "Select a category"}
+                  </option>
 
                   {categories.map((item) => (
                     <option key={item.id} value={item.name}>
                       {item.name}
                     </option>
                   ))}
+
+                  {category &&
+                    !categories.some((item) => item.name === category) && (
+                      <option value={category}>{category}</option>
+                    )}
                 </select>
 
                 <p className="product-field-hint">
-                  Choose one of the available product categories.
+                  Categories are loaded directly from your PostgreSQL database.
                 </p>
               </div>
 
@@ -727,7 +781,7 @@ export default function Products() {
                 <button
                   type="submit"
                   className="primary-btn"
-                  disabled={saving}
+                  disabled={saving || categoriesLoading || categories.length === 0}
                 >
                   {saving
                     ? "Saving..."

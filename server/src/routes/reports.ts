@@ -1,398 +1,239 @@
 
-import { Router, Request, Response } from "express";
+import { Router, type Request } from "express";
 import pool from "../config/db";
 
 const router = Router();
 
-// Validate optional month parameter (YYYY-MM)
-function getMonth(req: Request): string | null | false {
-  const month = req.query.month;
+function month(req: Request): string | null | false {
+  const value = req.query.month;
 
-  if (month === undefined) return null;
+  if (value === undefined) return null;
 
   if (
-    typeof month !== "string" ||
-    !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)
+    typeof value !== "string" ||
+    !/^\d{4}-(0[1-9]|1[0-2])$/.test(value)
   ) {
     return false;
   }
 
-  return month;
+  return value;
 }
 
-// 1. STOCK VALUE PER WAREHOUSE
-router.get("/stock-value", async (_req: Request, res: Response) => {
+// 1. Stock value per warehouse
+router.get("/stock-value", async (_req, res) => {
   try {
     const result = await pool.query(`
-      WITH warehouse_values AS (
-        SELECT
-          w."id" AS "warehouseId",
-          w."name" AS "warehouseName",
-          w."city",
-          COALESCE(SUM(si."quantity"), 0)::int AS "totalQuantity",
-          ROUND(
-            COALESCE(SUM(si."quantity" * p."price"), 0),
-            2
-          ) AS "totalStockValue",
-          COUNT(DISTINCT si."productId")::int AS "totalProducts"
-        FROM "Warehouse" w
-        LEFT JOIN "StockItem" si
-          ON si."warehouseId" = w."id"
-        LEFT JOIN "Product" p
-          ON p."id" = si."productId"
-        GROUP BY w."id", w."name", w."city"
-      )
       SELECT
-        *,
-        ROUND(
-          100.0 * "totalStockValue" /
-          NULLIF(SUM("totalStockValue") OVER (), 0),
-          2
-        ) AS "stockValuePercentage"
-      FROM warehouse_values
-      ORDER BY "totalStockValue" DESC
+        w.warehouse_id AS id,
+        w.name AS warehouse,
+        COALESCE(SUM(s.quantity * p.unit_price), 0)::numeric AS stock_value,
+        COALESCE(SUM(s.quantity), 0)::int AS units
+      FROM warehouses w
+      LEFT JOIN stock s USING (warehouse_id)
+      LEFT JOIN products p USING (product_id)
+      GROUP BY w.warehouse_id, w.name
+      ORDER BY stock_value DESC
     `);
 
-    res.json({
-      success: true,
-      report: "Stock Value per Warehouse",
-      data: result.rows,
-    });
+    res.json({ data: result.rows });
   } catch (error) {
-    console.error("Stock value report error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Unable to generate stock value report.",
-    });
+    console.error("STOCK VALUE REPORT ERROR:", error);
+    res.status(500).json({ message: "Failed to generate stock value report." });
   }
 });
 
-// 2. TOP 10 SELLING PRODUCTS
-router.get("/top-products", async (req: Request, res: Response) => {
+// 2. Top 10 selling products
+router.get("/top-products", async (req, res) => {
+  const selectedMonth = month(req);
+
+  if (selectedMonth === false) {
+    return res.status(400).json({ message: "Month must use YYYY-MM format." });
+  }
+
   try {
-    const month = getMonth(req);
-
-    if (month === false) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid month. Use YYYY-MM format.",
-      });
-    }
-
     const result = await pool.query(
       `
-      WITH product_sales AS (
-        SELECT
-          p."id" AS "productId",
-          p."sku",
-          p."name" AS "productName",
-          COALESCE(c."name", 'Uncategorized') AS "category",
-          SUM(soi."quantity")::int AS "unitsSold",
-          ROUND(SUM(soi."quantity" * soi."unitPrice"), 2) AS "totalSales"
-        FROM "SalesOrderItem" soi
-        INNER JOIN "SalesOrder" so
-          ON so."id" = soi."salesOrderId"
-        INNER JOIN "Product" p
-          ON p."id" = soi."productId"
-        LEFT JOIN "Category" c
-          ON c."id" = p."categoryId"
-        WHERE so."status" = 'Completed'
-          AND (
-            $1::text IS NULL
-            OR (
-              so."orderDate" >= TO_DATE($1, 'YYYY-MM')
-              AND so."orderDate" < TO_DATE($1, 'YYYY-MM') + INTERVAL '1 month'
-            )
-          )
-        GROUP BY p."id", p."sku", p."name", c."name"
-      ),
-      ranked_products AS (
-        SELECT
-          *,
-          RANK() OVER (
-            ORDER BY "unitsSold" DESC
-          ) AS "salesRank"
-        FROM product_sales
-      )
-      SELECT *
-      FROM ranked_products
-      ORDER BY "unitsSold" DESC, "totalSales" DESC
+      SELECT
+        p.product_id AS id,
+        p.sku,
+        p.name,
+        COALESCE(SUM(soi.quantity), 0)::int AS units_sold,
+        COALESCE(SUM(soi.quantity * soi.unit_price), 0)::numeric AS revenue
+      FROM sales_order_items soi
+      JOIN sales_orders so USING (sales_order_id)
+      JOIN products p USING (product_id)
+      WHERE so.status = 'Completed'
+        AND (
+          $1::text IS NULL
+          OR TO_CHAR(so.order_date, 'YYYY-MM') = $1
+        )
+      GROUP BY p.product_id, p.sku, p.name
+      ORDER BY units_sold DESC
       LIMIT 10
       `,
-      [month]
+      [selectedMonth]
     );
 
-    res.json({
-      success: true,
-      report: "Top 10 Selling Products",
-      month: month || "All time",
-      data: result.rows,
-    });
+    res.json({ data: result.rows });
   } catch (error) {
-    console.error("Top products report error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Unable to generate top products report.",
-    });
+    console.error("TOP PRODUCTS REPORT ERROR:", error);
+    res.status(500).json({ message: "Failed to generate top products report." });
   }
 });
 
-// 3. SLOW-MOVING PRODUCTS
-router.get("/slow-moving", async (_req: Request, res: Response) => {
+// 3. Products with no sales in the last 60 days
+router.get("/slow-moving", async (_req, res) => {
   try {
     const result = await pool.query(`
       SELECT
-        p."id" AS "productId",
-        p."sku",
-        p."name" AS "productName",
-        COALESCE(c."name", 'Uncategorized') AS "category",
-        p."stock",
-        p."price",
-        MAX(so."orderDate") AS "lastSaleDate",
-        CASE
-          WHEN MAX(so."orderDate") IS NULL THEN NULL
-          ELSE CURRENT_DATE - MAX(so."orderDate")::date
-        END AS "daysSinceLastSale"
-      FROM "Product" p
-      LEFT JOIN "Category" c
-        ON c."id" = p."categoryId"
-      LEFT JOIN "SalesOrderItem" soi
-        ON soi."productId" = p."id"
-      LEFT JOIN "SalesOrder" so
-        ON so."id" = soi."salesOrderId"
-        AND so."status" = 'Completed'
-      WHERE p."stock" > 0
-      GROUP BY
-        p."id",
-        p."sku",
-        p."name",
-        c."name",
-        p."stock",
-        p."price"
-      HAVING
-        MAX(so."orderDate") IS NULL
-        OR MAX(so."orderDate") < NOW() - INTERVAL '90 days'
-      ORDER BY "lastSaleDate" ASC NULLS FIRST
+        p.product_id AS id,
+        p.sku,
+        p.name,
+        COALESCE(stock_totals.stock, 0)::int AS stock,
+        sales.last_sale
+      FROM products p
+      LEFT JOIN (
+        SELECT
+          product_id,
+          SUM(quantity) AS stock
+        FROM stock
+        GROUP BY product_id
+      ) stock_totals USING (product_id)
+      LEFT JOIN (
+        SELECT
+          soi.product_id,
+          MAX(so.order_date) AS last_sale
+        FROM sales_order_items soi
+        JOIN sales_orders so USING (sales_order_id)
+        WHERE so.status = 'Completed'
+        GROUP BY soi.product_id
+      ) sales USING (product_id)
+      WHERE sales.last_sale IS NULL
+         OR sales.last_sale < NOW() - INTERVAL '60 days'
+      ORDER BY sales.last_sale NULLS FIRST
     `);
 
-    res.json({
-      success: true,
-      report: "Slow-Moving Products",
-      inactivityPeriod: "90 days",
-      data: result.rows,
-    });
+    res.json({ data: result.rows });
   } catch (error) {
-    console.error("Slow moving report error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Unable to generate slow-moving products report.",
-    });
+    console.error("SLOW MOVING REPORT ERROR:", error);
+    res.status(500).json({ message: "Failed to generate slow-moving report." });
   }
 });
 
-// 4. SUPPLIER COMPARISON
-router.get(
-  "/supplier-comparison",
-  async (_req: Request, res: Response) => {
-    try {
-      const result = await pool.query(`
-        WITH supplier_totals AS (
-          SELECT
-            s."id" AS "supplierId",
-            s."name" AS "supplierName",
-            s."email",
-            s."city",
-            COUNT(po."id")::int AS "totalOrders",
-            ROUND(COALESCE(SUM(po."total"), 0), 2) AS "totalPurchaseValue",
-            ROUND(COALESCE(AVG(po."total"), 0), 2) AS "averageOrderValue",
-            MAX(po."orderDate") AS "lastOrderDate"
-          FROM "Supplier" s
-          LEFT JOIN "PurchaseOrder" po
-            ON po."supplierId" = s."id"
-            AND po."status" <> 'Cancelled'
-          GROUP BY
-            s."id",
-            s."name",
-            s."email",
-            s."city"
-        )
-        SELECT
-          *,
-          RANK() OVER (
-            ORDER BY "totalPurchaseValue" DESC
-          ) AS "supplierRank"
-        FROM supplier_totals
-        ORDER BY "totalPurchaseValue" DESC
-      `);
-
-      res.json({
-        success: true,
-        report: "Supplier Comparison",
-        data: result.rows,
-      });
-    } catch (error) {
-      console.error("Supplier comparison report error:", error);
-      res.status(500).json({
-        success: false,
-        message: "Unable to generate supplier comparison report.",
-      });
-    }
-  }
-);
-
-// 5. MONTHLY PURCHASES VS SALES
-router.get(
-  "/purchases-vs-sales",
-  async (req: Request, res: Response) => {
-    try {
-      const month = getMonth(req);
-
-      if (month === false) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid month. Use YYYY-MM format.",
-        });
-      }
-
-      const result = await pool.query(
-        `
-        WITH monthly_purchases AS (
-          SELECT
-            DATE_TRUNC('month', "orderDate") AS month,
-            SUM("total") AS purchase_value
-          FROM "PurchaseOrder"
-          WHERE "status" IN ('Ordered', 'Received')
-            AND (
-              $1::text IS NULL
-              OR DATE_TRUNC('month', "orderDate") =
-                 TO_DATE($1, 'YYYY-MM')
-            )
-          GROUP BY DATE_TRUNC('month', "orderDate")
-        ),
-        monthly_sales AS (
-          SELECT
-            DATE_TRUNC('month', "orderDate") AS month,
-            SUM("total") AS sales_value
-          FROM "SalesOrder"
-          WHERE "status" = 'Completed'
-            AND (
-              $1::text IS NULL
-              OR DATE_TRUNC('month', "orderDate") =
-                 TO_DATE($1, 'YYYY-MM')
-            )
-          GROUP BY DATE_TRUNC('month', "orderDate")
-        ),
-        monthly_comparison AS (
-          SELECT
-            COALESCE(mp.month, ms.month) AS month,
-            ROUND(COALESCE(mp.purchase_value, 0), 2) AS "totalPurchases",
-            ROUND(COALESCE(ms.sales_value, 0), 2) AS "totalSales",
-            ROUND(
-              COALESCE(ms.sales_value, 0) -
-              COALESCE(mp.purchase_value, 0),
-              2
-            ) AS "difference"
-          FROM monthly_purchases mp
-          FULL OUTER JOIN monthly_sales ms
-            ON mp.month = ms.month
-        )
-        SELECT
-          TO_CHAR(month, 'YYYY-MM') AS "month",
-          "totalPurchases",
-          "totalSales",
-          "difference",
-          LAG("totalPurchases") OVER (
-            ORDER BY month
-          ) AS "previousMonthPurchases",
-          LAG("totalSales") OVER (
-            ORDER BY month
-          ) AS "previousMonthSales",
-          ROUND(
-            "totalSales" - LAG("totalSales") OVER (ORDER BY month),
-            2
-          ) AS "salesChangeFromPreviousMonth",
-          ROUND(
-            "totalPurchases" - LAG("totalPurchases") OVER (ORDER BY month),
-            2
-          ) AS "purchaseChangeFromPreviousMonth"
-        FROM monthly_comparison
-        ORDER BY month DESC
-        `,
-        [month]
-      );
-
-      res.json({
-        success: true,
-        report: "Monthly Purchases vs Sales",
-        month: month || "All months",
-        data: result.rows,
-      });
-    } catch (error) {
-      console.error("Purchases vs sales report error:", error);
-      res.status(500).json({
-        success: false,
-        message: "Unable to generate purchases vs sales report.",
-      });
-    }
-  }
-);
-
-// 6. LOW STOCK AND CHEAPEST SUPPLIER
-router.get("/low-stock", async (_req: Request, res: Response) => {
+// 4. Supplier comparison
+router.get("/supplier-comparison", async (_req, res) => {
   try {
     const result = await pool.query(`
-      WITH ranked_supplier_prices AS (
+      SELECT
+        s.supplier_id AS id,
+        s.name,
+        COUNT(ps.product_id)::int AS products,
+        ROUND(AVG(ps.supplier_price), 2) AS average_price,
+        ROUND(AVG(ps.lead_time_days), 1) AS average_lead_time
+      FROM suppliers s
+      LEFT JOIN product_suppliers ps USING (supplier_id)
+      GROUP BY s.supplier_id, s.name
+      ORDER BY average_price NULLS LAST
+    `);
+
+    res.json({ data: result.rows });
+  } catch (error) {
+    console.error("SUPPLIER COMPARISON REPORT ERROR:", error);
+    res.status(500).json({ message: "Failed to generate supplier comparison." });
+  }
+});
+
+// 5. Monthly purchases versus sales
+router.get("/purchases-vs-sales", async (req, res) => {
+  const selectedMonth = month(req);
+
+  if (selectedMonth === false) {
+    return res.status(400).json({ message: "Month must use YYYY-MM format." });
+  }
+
+  try {
+    const result = await pool.query(
+      `
+      WITH months AS (
+        SELECT generate_series(
+          DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '11 months',
+          DATE_TRUNC('month', CURRENT_DATE),
+          INTERVAL '1 month'
+        ) AS month_start
+      ),
+
+      purchases AS (
         SELECT
-          poi."productId",
-          s."id" AS "supplierId",
-          s."name" AS "supplierName",
-          poi."unitPrice" AS "cheapestPrice",
-          ROW_NUMBER() OVER (
-            PARTITION BY poi."productId"
-            ORDER BY
-              poi."unitPrice" ASC,
-              po."orderDate" DESC,
-              s."name" ASC
-          ) AS supplier_row
-        FROM "PurchaseOrderItem" poi
-        INNER JOIN "PurchaseOrder" po
-          ON po."id" = poi."purchaseOrderId"
-        INNER JOIN "Supplier" s
-          ON s."id" = po."supplierId"
-        WHERE po."status" = 'Received'
+          DATE_TRUNC('month', order_date) AS month_start,
+          SUM(total_amount) AS amount
+        FROM purchase_orders
+        WHERE status <> 'Cancelled'
+        GROUP BY DATE_TRUNC('month', order_date)
+      ),
+
+      sales AS (
+        SELECT
+          DATE_TRUNC('month', order_date) AS month_start,
+          SUM(total_amount) AS amount
+        FROM sales_orders
+        WHERE status = 'Completed'
+        GROUP BY DATE_TRUNC('month', order_date)
       )
+
       SELECT
-        p."id" AS "productId",
-        p."sku",
-        p."name" AS "productName",
-        COALESCE(c."name", 'Uncategorized') AS "category",
-        p."stock",
-        p."reorderLevel",
-        p."price",
-        cheapest."supplierName",
-        cheapest."supplierId",
-        cheapest."cheapestPrice"
-      FROM "Product" p
-      LEFT JOIN "Category" c
-        ON c."id" = p."categoryId"
-      LEFT JOIN ranked_supplier_prices cheapest
-        ON cheapest."productId" = p."id"
-        AND cheapest.supplier_row = 1
-      WHERE p."stock" <= p."reorderLevel"
-      ORDER BY p."stock" ASC
+        TO_CHAR(m.month_start, 'YYYY-MM') AS month,
+        COALESCE(p.amount, 0)::numeric AS purchases,
+        COALESCE(s.amount, 0)::numeric AS sales
+      FROM months m
+      LEFT JOIN purchases p
+        ON p.month_start = m.month_start
+      LEFT JOIN sales s
+        ON s.month_start = m.month_start
+      WHERE (
+        $1::text IS NULL
+        OR TO_CHAR(m.month_start, 'YYYY-MM') = $1
+      )
+      ORDER BY m.month_start
+      `,
+      [selectedMonth]
+    );
+
+    res.json({ data: result.rows });
+  } catch (error) {
+    console.error("PURCHASES VS SALES REPORT ERROR:", error);
+
+    res.status(500).json({
+      message: "Failed to generate purchase versus sales report.",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+});
+
+// 6. Products below reorder level
+router.get("/low-stock", async (_req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        p.product_id AS id,
+        p.sku,
+        p.name,
+        p.reorder_level,
+        COALESCE(SUM(st.quantity), 0)::int AS current_stock,
+        MIN(ps.supplier_price) AS cheapest_supplier_price,
+        (ARRAY_AGG(s.name ORDER BY ps.supplier_price))[1] AS cheapest_supplier
+      FROM products p
+      LEFT JOIN stock st USING (product_id)
+      LEFT JOIN product_suppliers ps USING (product_id)
+      LEFT JOIN suppliers s USING (supplier_id)
+      GROUP BY p.product_id, p.sku, p.name, p.reorder_level
+      HAVING COALESCE(SUM(st.quantity), 0) <= p.reorder_level
+      ORDER BY current_stock
     `);
 
-    res.json({
-      success: true,
-      report: "Low Stock and Cheapest Supplier",
-      data: result.rows,
-    });
+    res.json({ data: result.rows });
   } catch (error) {
-    console.error("Low stock report error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Unable to generate low stock report.",
-    });
+    console.error("LOW STOCK REPORT ERROR:", error);
+    res.status(500).json({ message: "Failed to generate low stock report." });
   }
 });
 

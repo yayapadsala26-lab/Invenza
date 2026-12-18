@@ -1,8 +1,11 @@
+
 # Invenza — Inventory Management System
 
-Invenza is an inventory management system built using React, TypeScript, Node.js, Express.js, and PostgreSQL.
+Invenza is a full-stack inventory management application built with React, TypeScript, Node.js, Express.js and PostgreSQL.
 
-## Technologies Used
+It provides product management, category management, supplier management, warehouse inventory, purchase orders, sales orders, stock tracking and inventory reports.
+
+## Technologies
 
 ### Frontend
 - React
@@ -17,24 +20,30 @@ Invenza is an inventory management system built using React, TypeScript, Node.js
 - Express.js
 - TypeScript
 - PostgreSQL
-- pg (node-postgres)
+- node-postgres (`pg`)
 
 ## Project Structure
 
 ```text
 Invenza/
 ├── client/
+│   └── src/
 ├── server/
 │   └── src/
-├── shared/
+│       ├── config/
+│       ├── routes/
+│       └── shared-types.ts
 ├── db/
 │   └── queries/
 │       ├── schema.sql
 │       └── seed.sql
+├── .gitignore
 └── README.md
 ```
 
 ## Requirements
+
+Install the following before setting up the project:
 
 - Node.js
 - PostgreSQL
@@ -46,107 +55,174 @@ Invenza/
 ### 1. Clone the repository
 
 ```bash
-git clone YOUR_GITHUB_REPOSITORY_URL
+git clone https://github.com/yayapadsala26-lab/Invenza.git
 cd Invenza
 ```
 
-### 2. Install frontend dependencies
+### 2. Create the PostgreSQL database
 
-```powershell
-cd client
-npm.cmd install
+Create an empty database named:
+
+```sql
+CREATE DATABASE invenza_db;
 ```
 
-### 3. Install backend dependencies
+### 3. Create the database schema
 
-Open another terminal:
+Open pgAdmin:
 
-```powershell
-cd server
-npm.cmd install
+1. Select the `invenza_db` database.
+2. Open Query Tool.
+3. Open `server/db/queries/schema.sql`.
+4. Execute the complete SQL script.
+
+The schema script is intended for a fresh, empty database.
+
+### 4. Insert sample data
+
+To load demonstration records, execute:
+
+```text
+server/db/queries/seed.sql
 ```
 
-### 4. Configure environment variables
+This step is optional. Run it only once after creating the schema.
 
-Create a `.env` file inside the server folder.
+### 5. Configure backend environment variables
 
-Copy the structure from `.env.example` and update the PostgreSQL password.
+Inside the `server` directory, create a `.env` file.
 
-Example:
+Use the following structure:
 
 ```env
-DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@localhost:5432/invenza_db"
+DB_HOST=localhost
+DB_PORT=5432
+DB_USER=postgres
+DB_PASSWORD=YOUR_POSTGRES_PASSWORD
+DB_NAME=invenza_db
 PORT=5000
 ```
 
-Never upload your real `.env` file to GitHub.
+Replace `YOUR_POSTGRES_PASSWORD` with your local PostgreSQL password.
 
-### 5. Create the PostgreSQL database
+Never commit your actual `.env` file to GitHub.
 
-Create a PostgreSQL database named:
+### 6. Install backend dependencies
 
-```text
-invenza_db
-```
-
-### 6. Execute the database schema
-
-Open PostgreSQL pgAdmin, select `invenza_db`, open Query Tool, and execute the SQL in:
-
-`db/queries/schema.sql`
-
-### 7. Insert database seed data
-
-Execute the SQL in:
-
-`db/queries/seed.sql`
-
-Only run the seed script if you want the supplied initial data.
-
-### 8. Start the backend
+Open a terminal:
 
 ```powershell
 cd server
-npm.cmd run dev
+npm.cmd install
 ```
 
-Backend:
-
-`http://localhost:5000`
-
-### 9. Start the frontend
+### 7. Install frontend dependencies
 
 Open another terminal:
 
 ```powershell
 cd client
+npm.cmd install
+```
+
+### 8. Start the backend
+
+From the `server` directory:
+
+```powershell
+npm.cmd run dev
+```
+
+Backend runs at:
+
+```text
+http://localhost:5000
+```
+
+### 9. Start the frontend
+
+From the `client` directory:
+
+```powershell
 npm.cmd run dev
 ```
 
 Open the local URL displayed by Vite, usually:
 
-`http://localhost:5173`
+```text
+http://localhost:5173
+```
 
-## Production Build
+## Production Builds
 
-Backend:
+### Backend
 
 ```powershell
 cd server
 npm.cmd run build
 ```
 
-Frontend:
+### Frontend
 
 ```powershell
 cd client
 npm.cmd run build
 ```
 
-## Database
+## Database Design
 
-Invenza uses PostgreSQL with the `pg` package and SQL queries. Database structure is maintained through SQL scripts.
+Invenza uses PostgreSQL with plain SQL queries through the `pg` package.
 
-## Project Status
+The database uses lowercase `snake_case` table and column names.
 
-This repository contains the Invenza inventory management application. Installation, database setup, and build instructions are documented above. Verify them in the target environment before describing the project as fully tested.
+Main tables:
+
+- `categories`
+- `customers`
+- `suppliers`
+- `warehouses`
+- `products`
+- `product_suppliers`
+- `stock`
+- `stock_movements`
+- `purchase_orders`
+- `purchase_order_items`
+- `sales_orders`
+- `sales_order_items`
+
+Database views:
+
+- `v_low_stock`
+- `v_stock_summary`
+
+Stock is maintained by product and warehouse in the `stock` table. It is not duplicated in the `products` table.
+
+Database constraints enforce valid quantities, prices, relationships and order statuses.
+
+## Main Features
+
+- Dashboard and inventory summaries
+- Product and category management
+- Supplier management
+- Warehouse management
+- Warehouse-level inventory
+- Purchase order management
+- Sales order management
+- Stock movement tracking
+- Low-stock monitoring
+- Inventory reports
+- CSV report exports
+
+## Important Notes
+
+- The SQL schema is intended for a fresh database.
+- Do not run the schema over an existing populated database.
+- Sample data is optional.
+- Database credentials must remain in the backend environment file.
+- The frontend and backend must be configured to communicate with each other.
+
+## Repository
+
+GitHub:
+
+https://github.com/yayapadsala26-lab/Invenza

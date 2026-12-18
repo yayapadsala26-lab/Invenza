@@ -27,6 +27,23 @@ interface Product {
   stock: number;
 }
 
+interface ProductsResponse {
+  data: Product[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  };
+  summary: {
+    totalProducts: number;
+    totalStock: number;
+    lowStock: number;
+    outOfStock: number;
+    totalValue: number;
+  };
+}
+
 interface InventoryItem {
   id: number;
   sku: string;
@@ -92,23 +109,57 @@ export default function Warehouses() {
   const [adjustmentQuantity, setAdjustmentQuantity] = useState("");
   const [adjustmentSaving, setAdjustmentSaving] = useState(false);
 
+  // Load every page of products because the Products API is paginated.
+  const loadAllProducts = async (): Promise<Product[]> => {
+    const firstResponse = await fetch(
+      `${PRODUCTS_URL}?page=1&pageSize=100`
+    );
+
+    const firstPage = await readResponse<ProductsResponse>(firstResponse);
+
+    if (!Array.isArray(firstPage.data)) {
+      throw new Error("Invalid product data received from the server.");
+    }
+
+    const allProducts = [...firstPage.data];
+    const totalPages = Number(firstPage.pagination?.totalPages || 1);
+
+    for (let currentPage = 2; currentPage <= totalPages; currentPage++) {
+      const response = await fetch(
+        `${PRODUCTS_URL}?page=${currentPage}&pageSize=100`
+      );
+
+      const result = await readResponse<ProductsResponse>(response);
+
+      if (!Array.isArray(result.data)) {
+        throw new Error("Invalid product data received from the server.");
+      }
+
+      allProducts.push(...result.data);
+    }
+
+    return allProducts;
+  };
+
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
       setPageError("");
 
-      const [warehouseResponse, productResponse] = await Promise.all([
+      const [warehouseResponse, allProducts] = await Promise.all([
         fetch(API_URL),
-        fetch(PRODUCTS_URL),
+        loadAllProducts(),
       ]);
 
-      const [warehouseData, productData] = await Promise.all([
-        readResponse<WarehouseItem[]>(warehouseResponse),
-        readResponse<Product[]>(productResponse),
-      ]);
+      const warehouseData =
+        await readResponse<WarehouseItem[]>(warehouseResponse);
+
+      if (!Array.isArray(warehouseData)) {
+        throw new Error("Invalid warehouse data received from the server.");
+      }
 
       setWarehouses(warehouseData);
-      setProducts(productData);
+      setProducts(allProducts);
     } catch (error) {
       setPageError(
         error instanceof Error ? error.message : "Unable to load inventory."
@@ -295,11 +346,8 @@ export default function Warehouses() {
     setAdjustingSku(null);
   };
 
-  // All products remain selectable, including products
-  // already assigned to this warehouse.
   const availableProducts = products;
 
-  // ADD PRODUCT TO WAREHOUSE
   const handleAddProduct = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setProductError("");
@@ -351,7 +399,6 @@ export default function Warehouses() {
     }
   };
 
-  // ADJUST QUANTITY IN THIS WAREHOUSE
   const handleAdjustment = async (
     event: FormEvent<HTMLFormElement>,
     sku: string
@@ -564,7 +611,6 @@ export default function Warehouses() {
           </div>
         </section>
 
-        {/* ADD PRODUCT MODAL */}
         {showProductForm && (
           <div className="warehouse-modal-overlay">
             <div className="warehouse-modal">
@@ -648,7 +694,6 @@ export default function Warehouses() {
           </div>
         )}
 
-        {/* ADJUST QUANTITY MODAL */}
         {adjustingSku && (
           <div className="warehouse-modal-overlay">
             <div className="warehouse-modal">
@@ -896,7 +941,6 @@ export default function Warehouses() {
         </div>
       </section>
 
-      {/* ADD / EDIT WAREHOUSE */}
       {showForm && (
         <div
           className="warehouse-modal-overlay"

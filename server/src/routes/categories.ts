@@ -9,15 +9,15 @@ router.get("/", async (_req: Request, res: Response) => {
   try {
     const result = await pool.query(`
       SELECT
-        c."id",
-        c."name",
-        c."description",
-        COUNT(p."id")::int AS "productCount"
-      FROM "Category" c
-      LEFT JOIN "Product" p
-        ON p."categoryId" = c."id"
-      GROUP BY c."id", c."name", c."description"
-      ORDER BY c."name" ASC
+        c.category_id AS id,
+        c.name,
+        c.description,
+        COUNT(p.product_id)::int AS "productCount"
+      FROM categories c
+      LEFT JOIN products p
+        ON p.category_id = c.category_id
+      GROUP BY c.category_id, c.name, c.description
+      ORDER BY c.name ASC
     `);
 
     res.json({ success: true, data: result.rows });
@@ -43,10 +43,10 @@ router.post("/", async (req: Request, res: Response) => {
     }
 
     const result = await pool.query(
-      `INSERT INTO "Category" ("name", "description", "createdAt", "updatedAt")
-       VALUES ($1, $2, NOW(), NOW())
-       RETURNING "id", "name", "description"`,
-      [name.trim(), description?.trim() || null]
+      `INSERT INTO categories (name, description)
+       VALUES ($1, $2)
+       RETURNING category_id AS id, name, description`,
+      [name.trim(), typeof description === "string" ? description.trim() || null : null]
     );
 
     res.status(201).json({
@@ -91,13 +91,16 @@ router.put("/:id", async (req: Request, res: Response) => {
     }
 
     const result = await pool.query(
-      `UPDATE "Category"
-       SET "name" = $1,
-           "description" = $2,
-           "updatedAt" = NOW()
-       WHERE "id" = $3
-       RETURNING "id", "name", "description"`,
-      [name.trim(), description?.trim() || null, id]
+      `UPDATE categories
+       SET name = $1,
+           description = $2
+       WHERE category_id = $3
+       RETURNING category_id AS id, name, description`,
+      [
+        name.trim(),
+        typeof description === "string" ? description.trim() || null : null,
+        id,
+      ]
     );
 
     if (result.rowCount === 0) {
@@ -141,9 +144,9 @@ router.delete("/:id", async (req: Request, res: Response) => {
     }
 
     const result = await pool.query(
-      `DELETE FROM "Category"
-       WHERE "id" = $1
-       RETURNING "id"`,
+      `DELETE FROM categories
+       WHERE category_id = $1
+       RETURNING category_id`,
       [id]
     );
 

@@ -1,313 +1,306 @@
-import { Router, Request, Response } from "express";
+
+import { Router } from "express";
+import type { PoolClient } from "pg";
 import pool from "../config/db";
-import {
-  addStock,
-  recordMovement,
-  syncProductStock,
-  MovementType,
-} from "../lib/stock";
+import { changeStock, type MovementType } from "../lib/stock";
 
 const router = Router();
 
-// An error whose message is safe to show to the user (reported as HTTP 400).
-class StockError extends Error {}
-
-async function findProduct(sku: string) {
-  const result = await pool.query(
-    `SELECT id, sku, name FROM "Product" WHERE sku = $1`,
-    [sku]
-  );
-
-  return result.rows[0] as { id: number; sku: string; name: string } | undefined;
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : "An unexpected database error occurred.";
 }
 
-async function findWarehouse(id: number) {
-  const result = await pool.query(
-    `SELECT id, name FROM "Warehouse" WHERE id = $1`,
-    [id]
-  );
-
-  return result.rows[0] as { id: number; name: string } | undefined;
+async function rollbackSafely(client: PoolClient) {
+  try {
+    await client.query("ROLLBACK");
+  } catch (error) {
+    console.error("Transaction rollback error:", error);
+  }
 }
 
-// Get current stock records
-router.get("/", async (_req: Request, res: Response) => {
+// GET all current stock records
+router.get("/", async (_req, res) => {
   try {
     const result = await pool.query(`
       SELECT
-        si.id,
+        p.product_id AS id,
         p.sku AS "productSku",
         p.name AS "productName",
-        si."warehouseId",
+        COALESCE(cat.name, 'Uncategorized') AS category,
+        w.warehouse_id AS "warehouseId",
         w.name AS "warehouseName",
-        si.quantity
-      FROM "StockItem" si
-      INNER JOIN "Product" p ON p.id = si."productId"
-      INNER JOIN "Warehouse" w ON w.id = si."warehouseId"
-      ORDER BY si."createdAt" DESC, si.id DESC
+        s.quantity,
+        p.unit_price AS price,
+        p.reorder_level AS "reorderLevel"
+      FROM stock s
+      INNER JOIN products p
+        ON p.product_id = s.product_id
+      INNER JOIN warehouses w
+        ON w.warehouse_id = s.warehouse_id
+      LEFT JOIN categories cat
+        ON cat.category_id = p.category_id
+      ORDER BY p.name, w.name
     `);
 
     res.json(result.rows);
   } catch (error) {
-    console.error("Get stock error:", error);
-    res.status(500).json({ message: "Failed to fetch stock records." });
+    console.error("Fetch stock error:", error);
+
+    res.status(500).json({
+      message: "Failed to fetch stock records.",
+    });
   }
 });
 
-// Get stock movement history
-router.get("/movements", async (_req: Request, res: Response) => {
+// GET stock movement history
+router.get("/movements", async (_req, res) => {
   try {
     const result = await pool.query(`
       SELECT
-        sm.id,
+        sm.movement_id AS id,
         p.sku AS "productSku",
         p.name AS "productName",
-        sm."warehouseId",
+        w.warehouse_id AS "warehouseId",
         w.name AS "warehouseName",
-        sm.type::text AS type,
-        sm.quantity,
-        sm.date
-      FROM "StockMovement" sm
-      INNER JOIN "Product" p ON p.id = sm."productId"
-      INNER JOIN "Warehouse" w ON w.id = sm."warehouseId"
-      ORDER BY sm.date DESC, sm.id DESC
+        sm.movement_type AS type,
+        sm.quantity_change AS quantity,
+        sm.reference,
+        sm.notes,
+        sm.created_at AS date
+      FROM stock_movements sm
+      INNER JOIN products p
+        ON p.product_id = sm.product_id
+      INNER JOIN warehouses w
+        ON w.warehouse_id = sm.warehouse_id
+      ORDER BY sm.created_at DESC
+      LIMIT 500
     `);
 
     res.json(result.rows);
   } catch (error) {
-    console.error("Get stock movements error:", error);
-    res.status(500).json({ message: "Failed to fetch movement history." });
+    console.error("Fetch stock movements error:", error);
+
+    res.status(500).json({
+      message: "Failed to fetch movement history.",
+    });
   }
 });
 
-// Record a stock movement
-router.post("/movements", async (req: Request, res: Response) => {
-  let client;
+// RECORD stock movement
+router.post("/movements", async (req, res) => {
+  const { productSku, warehouseId, type, quantity } = req.body;
+
+  const q = Number(quantity);
+  const wid = Number(warehouseId);
+  const sku = String(productSku ?? "").trim();
+
+  if (
+    !["IN", "OUT", "ADJUST"].includes(type) ||
+    !Number.isInteger(q) ||
+    q < 0 ||
+    (type !== "ADJUST" && q === 0) ||
+    !Number.isInteger(wid) ||
+    wid <= 0 ||
+    !sku
+  ) {
+    res.status(400).json({
+      message: "Invalid product, warehouse, movement type or quantity.",
+    });
+    return;
+  }
+
+  let client: PoolClient | undefined;
 
   try {
-    const { productSku, warehouseId, type, quantity } = req.body;
-
-    const parsedWarehouseId = Number(warehouseId);
-    const parsedQuantity = Number(quantity);
-
-    if (!productSku || typeof productSku !== "string") {
-      res.status(400).json({ message: "Please select a valid product." });
-      return;
-    }
-
-    if (!Number.isInteger(parsedWarehouseId) || parsedWarehouseId <= 0) {
-      res.status(400).json({ message: "Please select a valid warehouse." });
-      return;
-    }
-
-    if (!["IN", "OUT", "ADJUST"].includes(type)) {
-      res.status(400).json({ message: "Select a valid movement type." });
-      return;
-    }
-
-    if (!Number.isInteger(parsedQuantity) || parsedQuantity < 0) {
-      res.status(400).json({ message: "Quantity must be a whole number of 0 or greater." });
-      return;
-    }
-
-    if (type !== "ADJUST" && parsedQuantity <= 0) {
-      res.status(400).json({ message: "Stock In and Stock Out quantities must be greater than 0." });
-      return;
-    }
-
-    const product = await findProduct(productSku);
-
-    if (!product) {
-      res.status(404).json({ message: "Product not found." });
-      return;
-    }
-
-    const warehouse = await findWarehouse(parsedWarehouseId);
-
-    if (!warehouse) {
-      res.status(404).json({ message: "Warehouse not found." });
-      return;
-    }
-
     client = await pool.connect();
     await client.query("BEGIN");
 
-    // Make sure the stock row exists, then lock it so two movements for the
-    // same product and warehouse cannot run at the same time.
-    await client.query(
-      `
-        INSERT INTO "StockItem"
-          ("productId", "warehouseId", quantity, "createdAt", "updatedAt")
-        VALUES ($1, $2, 0, NOW(), NOW())
-        ON CONFLICT ("productId", "warehouseId") DO NOTHING
-      `,
-      [product.id, parsedWarehouseId]
+    const productResult = await client.query(
+      `SELECT product_id
+       FROM products
+       WHERE sku = $1`,
+      [sku]
     );
 
-    const locked = await client.query(
-      `
-        SELECT id, quantity
-        FROM "StockItem"
-        WHERE "productId" = $1 AND "warehouseId" = $2
-        FOR UPDATE
-      `,
-      [product.id, parsedWarehouseId]
+    if (productResult.rowCount === 0) {
+      throw new Error("Product not found.");
+    }
+
+    const productId = Number(productResult.rows[0].product_id);
+
+    const warehouseResult = await client.query(
+      `SELECT warehouse_id
+       FROM warehouses
+       WHERE warehouse_id = $1`,
+      [wid]
     );
 
-    const item = locked.rows[0] as { id: number; quantity: number };
+    if (warehouseResult.rowCount === 0) {
+      throw new Error("Warehouse not found.");
+    }
 
-    // Stock Out is stored as a positive quantity with type OUT.
-    // An adjustment is stored as the signed difference.
-    let movementQuantity = parsedQuantity;
-    let newQuantity = item.quantity;
+    let delta: number;
 
     if (type === "IN") {
-      newQuantity = item.quantity + parsedQuantity;
+      delta = q;
     } else if (type === "OUT") {
-      if (item.quantity < parsedQuantity) {
-        throw new StockError("Not enough stock available in this warehouse.");
-      }
-
-      newQuantity = item.quantity - parsedQuantity;
+      delta = -q;
     } else {
-      movementQuantity = parsedQuantity - item.quantity;
+      const currentResult = await client.query(
+        `SELECT quantity
+         FROM stock
+         WHERE product_id = $1
+           AND warehouse_id = $2`,
+        [productId, wid]
+      );
 
-      if (movementQuantity === 0) {
-        throw new StockError(
-          "The counted quantity is already the same as the current stock."
-        );
-      }
+      const currentQuantity = Number(
+        currentResult.rows[0]?.quantity ?? 0
+      );
 
-      newQuantity = parsedQuantity;
+      delta = q - currentQuantity;
     }
 
-    await client.query(
-      `UPDATE "StockItem" SET quantity = $1, "updatedAt" = NOW() WHERE id = $2`,
-      [newQuantity, item.id]
-    );
+    // An unchanged physical count does not create a movement.
+    if (delta === 0) {
+      const currentResult = await client.query(
+        `SELECT quantity
+         FROM stock
+         WHERE product_id = $1
+           AND warehouse_id = $2`,
+        [productId, wid]
+      );
 
-    const movement = await recordMovement(
-      client,
-      product.id,
-      parsedWarehouseId,
-      type as MovementType,
-      movementQuantity
-    );
+      const total = Number(currentResult.rows[0]?.quantity ?? 0);
 
-    await syncProductStock(client, product.id);
-    await client.query("COMMIT");
+      await client.query("COMMIT");
 
-    res.status(201).json({
-      id: movement.id,
-      productSku: product.sku,
-      productName: product.name,
-      warehouseId: parsedWarehouseId,
-      warehouseName: warehouse.name,
-      type,
-      quantity: movementQuantity,
-      date: movement.date,
-    });
-  } catch (error) {
-    if (client) await client.query("ROLLBACK").catch(() => undefined);
+      res.status(200).json({
+        message: "Stock is already at the specified quantity. No movement was needed.",
+        quantity: total,
+      });
 
-    console.error("Create stock movement error:", error);
-
-    if (error instanceof StockError) {
-      res.status(400).json({ message: error.message });
       return;
     }
 
-    res.status(500).json({ message: "Failed to record stock movement." });
+    const movementType = type as MovementType;
+
+    const total = await changeStock(
+      client,
+      productId,
+      wid,
+      delta,
+      movementType,
+      "MANUAL",
+      type === "ADJUST"
+        ? "Physical stock adjustment"
+        : "Manual stock movement"
+    );
+
+    await client.query("COMMIT");
+
+    res.status(201).json({
+      message: "Stock movement recorded successfully.",
+      quantity: total,
+    });
+  } catch (error) {
+    if (client) {
+      await rollbackSafely(client);
+    }
+
+    console.error("Record stock movement error:", error);
+
+    res.status(400).json({
+      message: getErrorMessage(error),
+    });
   } finally {
     client?.release();
   }
 });
 
-// Keep the old add-stock endpoint working for legacy migration.
-// New stock entries are recorded as Stock In movements.
-router.post("/", async (req: Request, res: Response) => {
-  let client;
+// ADD stock directly
+router.post("/", async (req, res) => {
+  const { productSku, warehouseId, quantity } = req.body;
+
+  const q = Number(quantity);
+  const wid = Number(warehouseId);
+  const sku = String(productSku ?? "").trim();
+
+  if (
+    !sku ||
+    !Number.isInteger(q) ||
+    q <= 0 ||
+    !Number.isInteger(wid) ||
+    wid <= 0
+  ) {
+    res.status(400).json({
+      message: "A valid product, warehouse and positive quantity are required.",
+    });
+    return;
+  }
+
+  let client: PoolClient | undefined;
 
   try {
-    const { productSku, warehouseId, quantity } = req.body;
-    const parsedWarehouseId = Number(warehouseId);
-    const parsedQuantity = Number(quantity);
-
-    if (!productSku || typeof productSku !== "string") {
-      res.status(400).json({ message: "Please select a valid product." });
-      return;
-    }
-
-    if (!Number.isInteger(parsedWarehouseId) || parsedWarehouseId <= 0) {
-      res.status(400).json({ message: "Please select a valid warehouse." });
-      return;
-    }
-
-    if (!Number.isInteger(parsedQuantity) || parsedQuantity < 0) {
-      res.status(400).json({ message: "Quantity must be a whole number of 0 or greater." });
-      return;
-    }
-
-    const product = await findProduct(productSku);
-
-    if (!product) {
-      res.status(404).json({ message: "Product not found." });
-      return;
-    }
-
-    const warehouse = await findWarehouse(parsedWarehouseId);
-
-    if (!warehouse) {
-      res.status(404).json({ message: "Warehouse not found." });
-      return;
-    }
-
     client = await pool.connect();
     await client.query("BEGIN");
 
-    const item = await addStock(
-      client,
-      product.id,
-      parsedWarehouseId,
-      parsedQuantity
+    const productResult = await client.query(
+      `SELECT product_id
+       FROM products
+       WHERE sku = $1`,
+      [sku]
     );
 
-    if (parsedQuantity > 0) {
-      await recordMovement(client, product.id, parsedWarehouseId, "IN", parsedQuantity);
+    if (productResult.rowCount === 0) {
+      throw new Error("Product not found.");
     }
 
-    await syncProductStock(client, product.id);
+    const productId = Number(productResult.rows[0].product_id);
+
+    const total = await changeStock(
+      client,
+      productId,
+      wid,
+      q,
+      "IN",
+      "MANUAL_IN",
+      "Stock added"
+    );
+
     await client.query("COMMIT");
 
     res.status(201).json({
-      id: item.id,
-      productSku: product.sku,
-      productName: product.name,
-      warehouseId: parsedWarehouseId,
-      warehouseName: warehouse.name,
-      quantity: item.quantity,
+      message: "Stock added successfully.",
+      quantity: total,
     });
   } catch (error) {
-    if (client) await client.query("ROLLBACK").catch(() => undefined);
+    if (client) {
+      await rollbackSafely(client);
+    }
 
-    console.error("Create stock error:", error);
-    res.status(500).json({ message: "Failed to create stock record." });
+    console.error("Add stock error:", error);
+
+    res.status(400).json({
+      message: getErrorMessage(error),
+    });
   } finally {
     client?.release();
   }
 });
 
-// Direct editing is disabled so stock changes cannot bypass movement history.
-router.put("/:id", (_req: Request, res: Response) => {
+// Stock changes must be recorded as movements
+router.put("/:id", (_req, res) => {
   res.status(405).json({
-    message: "Direct stock editing is disabled. Record a Stock In, Stock Out, or Adjustment movement instead.",
+    message: "Stock is changed through stock movements.",
   });
 });
 
-// Direct deletion is disabled to preserve the stock audit history.
-router.delete("/:id", (_req: Request, res: Response) => {
+router.delete("/:id", (_req, res) => {
   res.status(405).json({
-    message: "Stock records cannot be deleted. Use a Stock Out or Adjustment movement instead.",
+    message: "Stock history cannot be deleted.",
   });
 });
 

@@ -22,7 +22,7 @@ interface Supplier {
 }
 
 interface Product {
-  id?: number;
+  id: number;
   sku: string;
   name: string;
   price: number;
@@ -41,9 +41,9 @@ interface PurchaseOrder {
   orderNumber: string;
   supplierId: number;
   warehouseId: number;
-  warehouseName?: string;
+  warehouseName: string;
   productSku: string;
-  productName?: string;
+  productName: string;
   quantity: number;
   unitPrice: number;
   orderDate: string;
@@ -58,10 +58,17 @@ const emptyForm = {
   productSku: "",
   quantity: "1",
   unitPrice: "",
-  orderDate: new Date().toISOString().split("T")[0],
+  orderDate: new Date().toISOString().slice(0, 10),
   expectedDate: "",
   status: "Pending" as OrderStatus,
   notes: "",
+};
+
+const asArray = (value: any): any[] => {
+  if (Array.isArray(value)) return value;
+  if (Array.isArray(value?.data)) return value.data;
+  if (Array.isArray(value?.rows)) return value.rows;
+  return [];
 };
 
 const PurchaseOrders = () => {
@@ -69,10 +76,13 @@ const PurchaseOrders = () => {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
+
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
+
   const [showModal, setShowModal] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
+
   const [form, setForm] = useState(emptyForm);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -87,76 +97,76 @@ const PurchaseOrders = () => {
       setLoading(true);
       setError("");
 
-      const [
-        ordersResponse,
-        suppliersResponse,
-        productsResponse,
-        warehousesResponse,
-      ] = await Promise.all([
+      const responses = await Promise.all([
         fetch(`${API_URL}/purchase-orders`),
         fetch(`${API_URL}/suppliers`),
         fetch(`${API_URL}/products`),
         fetch(`${API_URL}/warehouses`),
       ]);
 
-      if (
-        !ordersResponse.ok ||
-        !suppliersResponse.ok ||
-        !productsResponse.ok ||
-        !warehousesResponse.ok
-      ) {
+      if (responses.some((response) => !response.ok)) {
         throw new Error("Unable to load purchase order data.");
       }
 
-      const [
-        ordersData,
-        suppliersData,
-        productsData,
-        warehousesData,
-      ] = await Promise.all([
-        ordersResponse.json(),
-        suppliersResponse.json(),
-        productsResponse.json(),
-        warehousesResponse.json(),
-      ]);
+      const [ordersRaw, suppliersRaw, productsRaw, warehousesRaw] =
+        await Promise.all(responses.map((response) => response.json()));
 
-      setSuppliers(Array.isArray(suppliersData) ? suppliersData : []);
-setProducts(
-  Array.isArray(productsData)
-    ? productsData
-    : Array.isArray(productsData?.data)
-      ? productsData.data
-      : []
-);
-setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
+      const supplierList = asArray(suppliersRaw);
+      const productList = asArray(productsRaw);
+      const warehouseList = asArray(warehousesRaw);
+      const orderList = asArray(ordersRaw);
+
+      setSuppliers(
+        supplierList.map((item: any) => ({
+          id: Number(item.id ?? item.supplier_id),
+          name: item.name ?? "",
+        }))
+      );
+
+      setProducts(
+        productList.map((item: any) => ({
+          id: Number(item.id ?? item.product_id),
+          sku: item.sku ?? "",
+          name: item.name ?? "",
+          price: Number(
+            item.price ?? item.unitPrice ?? item.unit_price ?? 0
+          ),
+        }))
+      );
+
+      setWarehouses(
+        warehouseList.map((item: any) => ({
+          id: Number(item.id ?? item.warehouse_id),
+          name: item.name ?? "",
+          city: item.city ?? "",
+        }))
+      );
 
       setOrders(
-        ordersData.map((order: any) => ({
-          id: order.id,
-          orderNumber: order.orderNumber || `PO-${order.id}`,
-          supplierId: order.supplierId,
-          warehouseId: order.warehouseId,
-          warehouseName: order.warehouseName || "",
-          productSku: order.productSku || "",
-          productName: order.productName || "",
-          quantity: Number(order.quantity || 0),
-          unitPrice: Number(order.unitPrice || 0),
-          orderDate: order.orderDate
-            ? String(order.orderDate).slice(0, 10)
+        orderList.map((item: any) => ({
+          id: Number(item.id),
+          orderNumber: item.orderNumber || `PO-${item.id}`,
+          supplierId: Number(item.supplierId ?? item.supplier_id),
+          warehouseId: Number(item.warehouseId ?? item.warehouse_id ?? 0),
+          warehouseName: item.warehouseName ?? "",
+          productSku: item.productSku ?? "",
+          productName: item.productName ?? "",
+          quantity: Number(item.quantity ?? 0),
+          unitPrice: Number(item.unitPrice ?? 0),
+          orderDate: item.orderDate
+            ? String(item.orderDate).slice(0, 10)
             : "",
-          expectedDate: order.expectedDate
-            ? String(order.expectedDate).slice(0, 10)
+          expectedDate: item.expectedDate
+            ? String(item.expectedDate).slice(0, 10)
             : "",
-          status: order.status,
-          notes: order.notes || "",
+          status: item.status === "Approved" ? "Ordered" : item.status,
+          notes: item.notes ?? "",
         }))
       );
     } catch (err) {
       console.error("Purchase Orders loading error:", err);
       setError(
-        err instanceof Error
-          ? err.message
-          : "Could not connect to the backend."
+        err instanceof Error ? err.message : "Backend connection failed."
       );
     } finally {
       setLoading(false);
@@ -164,50 +174,48 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
   };
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, []);
 
   const getSupplierName = (id: number) =>
-    suppliers.find((supplier) => supplier.id === id)?.name ??
-    "Unknown supplier";
+    suppliers.find((item) => item.id === id)?.name ?? "Unknown supplier";
 
   const getProductName = (sku: string, savedName?: string) =>
-    products.find((product) => product.sku === sku)?.name ??
+    products.find((item) => item.sku === sku)?.name ??
     savedName ??
     "Unknown product";
 
   const getWarehouseName = (id: number, savedName?: string) =>
-    warehouses.find((warehouse) => warehouse.id === id)?.name ??
+    warehouses.find((item) => item.id === id)?.name ??
     savedName ??
     "Unknown warehouse";
 
-  const filteredOrders = useMemo(() => {
-    return orders.filter((order) => {
-      const supplier = getSupplierName(order.supplierId);
-      const product = getProductName(order.productSku, order.productName);
-      const warehouse = getWarehouseName(
-        order.warehouseId,
-        order.warehouseName
-      );
+  const filteredOrders = useMemo(
+    () =>
+      orders.filter((order) => {
+        const searchText = search.toLowerCase();
 
-      const searchText = search.toLowerCase();
+        const matchesSearch = [
+          order.orderNumber,
+          getSupplierName(order.supplierId),
+          getProductName(order.productSku, order.productName),
+          getWarehouseName(order.warehouseId, order.warehouseName),
+        ].some((value) => value.toLowerCase().includes(searchText));
 
-      const matchesSearch =
-        order.orderNumber.toLowerCase().includes(searchText) ||
-        supplier.toLowerCase().includes(searchText) ||
-        product.toLowerCase().includes(searchText) ||
-        warehouse.toLowerCase().includes(searchText);
-
-      const matchesStatus =
-        statusFilter === "All" || order.status === statusFilter;
-
-      return matchesSearch && matchesStatus;
-    });
-  }, [orders, search, statusFilter, suppliers, products, warehouses]);
+        return (
+          matchesSearch &&
+          (statusFilter === "All" || order.status === statusFilter)
+        );
+      }),
+    [orders, search, statusFilter, suppliers, products, warehouses]
+  );
 
   const totalValue = orders
     .filter((order) => order.status !== "Cancelled")
-    .reduce((sum, order) => sum + order.quantity * order.unitPrice, 0);
+    .reduce(
+      (sum, order) => sum + order.quantity * order.unitPrice,
+      0
+    );
 
   const pendingCount = orders.filter(
     (order) => order.status === "Pending"
@@ -236,7 +244,7 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
 
     setForm({
       supplierId: String(order.supplierId),
-      warehouseId: String(order.warehouseId),
+      warehouseId: String(order.warehouseId || ""),
       productSku: order.productSku,
       quantity: String(order.quantity),
       unitPrice: String(order.unitPrice),
@@ -256,7 +264,7 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
     setForm((previous) => ({
       ...previous,
       productSku: sku,
-      unitPrice: product ? String(product.price) : previous.unitPrice,
+      unitPrice: product ? String(product.price) : "",
     }));
   };
 
@@ -269,17 +277,17 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
     const quantity = Number(form.quantity);
     const unitPrice = Number(form.unitPrice);
 
-    if (!suppliers.some((supplier) => supplier.id === supplierId)) {
+    if (!suppliers.some((item) => item.id === supplierId)) {
       setError("Please select a valid supplier.");
       return;
     }
 
-    if (!warehouses.some((warehouse) => warehouse.id === warehouseId)) {
+    if (!warehouses.some((item) => item.id === warehouseId)) {
       setError("Please select a valid warehouse.");
       return;
     }
 
-    if (!products.some((product) => product.sku === form.productSku)) {
+    if (!products.some((item) => item.sku === form.productSku)) {
       setError("Please select a valid product.");
       return;
     }
@@ -300,33 +308,16 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
     }
 
     if (form.expectedDate < form.orderDate) {
-      setError("Expected delivery date cannot be before the order date.");
+      setError("Expected delivery cannot be before the order date.");
       return;
     }
 
     if (editingReceivedOrder) {
-      const original = editingReceivedOrder;
-
-      if (
-        warehouseId !== original.warehouseId ||
-        quantity !== original.quantity ||
-        form.productSku !== original.productSku ||
-        form.status !== "Received" ||
-        unitPrice !== original.unitPrice
-      ) {
-        setError(
-          "This order has already been received. Its product, quantity, warehouse and status cannot be changed."
-        );
-        return;
-      }
+      setError("Received purchase orders cannot be edited.");
+      return;
     }
 
-    const existingOrder = orders.find((item) => item.id === editingId);
-
     const orderData = {
-      orderNumber:
-        existingOrder?.orderNumber ||
-        `PO-${Date.now().toString().slice(-8)}`,
       supplierId,
       warehouseId,
       productSku: form.productSku,
@@ -367,9 +358,7 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
       await loadData();
     } catch (err) {
       setError(
-        err instanceof Error
-          ? err.message
-          : "Something went wrong while saving the order."
+        err instanceof Error ? err.message : "Could not save purchase order."
       );
     } finally {
       setSaving(false);
@@ -377,11 +366,7 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
   };
 
   const deleteOrder = async (id: number) => {
-    if (
-      !window.confirm(
-        "Are you sure you want to delete this purchase order?"
-      )
-    ) {
+    if (!window.confirm("Are you sure you want to delete this purchase order?")) {
       return;
     }
 
@@ -399,9 +384,7 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
       await loadData();
     } catch (err) {
       window.alert(
-        err instanceof Error
-          ? err.message
-          : "Could not delete purchase order."
+        err instanceof Error ? err.message : "Could not delete purchase order."
       );
     }
   };
@@ -434,8 +417,7 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
         </div>
 
         <button className="purchase-primary-btn" onClick={openAddModal}>
-          <Plus size={18} />
-          Create Purchase Order
+          <Plus size={18} /> Create Purchase Order
         </button>
       </div>
 
@@ -508,18 +490,14 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
           <div className="purchase-empty">
             <h3>Unable to load purchase orders</h3>
             <p>{error}</p>
-            <button className="purchase-primary-btn" onClick={loadData}>
+            <button className="purchase-primary-btn" onClick={() => void loadData()}>
               Try Again
             </button>
           </div>
         ) : filteredOrders.length === 0 ? (
           <div className="purchase-empty">
             <div className="purchase-empty-icon"><Package size={30} /></div>
-            <h3>
-              {orders.length === 0
-                ? "No purchase orders yet"
-                : "No matching orders"}
-            </h3>
+            <h3>{orders.length === 0 ? "No purchase orders yet" : "No matching orders"}</h3>
             <p>
               {orders.length === 0
                 ? "Create your first purchase order to start tracking supplier orders."
@@ -547,20 +525,14 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                   <th>ACTIONS</th>
                 </tr>
               </thead>
+
               <tbody>
                 {filteredOrders.map((order) => (
                   <tr key={order.id}>
                     <td><strong>{order.orderNumber}</strong></td>
                     <td>{getSupplierName(order.supplierId)}</td>
-                    <td>
-                      {getProductName(order.productSku, order.productName)}
-                    </td>
-                    <td>
-                      {getWarehouseName(
-                        order.warehouseId,
-                        order.warehouseName
-                      )}
-                    </td>
+                    <td>{getProductName(order.productSku, order.productName)}</td>
+                    <td>{getWarehouseName(order.warehouseId, order.warehouseName)}</td>
                     <td>{order.quantity}</td>
                     <td className="purchase-total">
                       {formatCurrency(order.quantity * order.unitPrice)}
@@ -576,13 +548,14 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                         <button
                           title="Edit order"
                           onClick={() => openEditModal(order)}
+                          disabled={order.status === "Received"}
                         >
                           <Pencil size={16} />
                         </button>
                         <button
                           className="delete"
                           title="Delete order"
-                          onClick={() => deleteOrder(order.id)}
+                          onClick={() => void deleteOrder(order.id)}
                           disabled={order.status === "Received"}
                         >
                           <Trash2 size={16} />
@@ -611,16 +584,15 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
               <div>
                 <span className="purchase-eyebrow">SUPPLIER MANAGEMENT</span>
                 <h2>
-                  {editingId !== null
-                    ? "Edit Purchase Order"
-                    : "Create Purchase Order"}
+                  {editingId !== null ? "Edit Purchase Order" : "Create Purchase Order"}
                 </h2>
                 <p>Enter the details of your supplier order.</p>
               </div>
+
               <button
                 className="purchase-close"
-                onClick={() => setShowModal(false)}
                 type="button"
+                onClick={() => setShowModal(false)}
                 disabled={saving}
               >
                 <X />
@@ -629,13 +601,6 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
 
             <form onSubmit={handleSubmit}>
               {error && <div className="purchase-error">{error}</div>}
-
-              {editingReceivedOrder && (
-                <div className="purchase-error">
-                  This order has been received. Product, quantity, warehouse
-                  and status are locked to protect your stock records.
-                </div>
-              )}
 
               <div className="purchase-form-grid">
                 <label>
@@ -661,7 +626,6 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                   <select
                     required
                     value={form.warehouseId}
-                    disabled={!!editingReceivedOrder}
                     onChange={(event) =>
                       setForm({ ...form, warehouseId: event.target.value })
                     }
@@ -671,7 +635,6 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                       <option key={warehouse.id} value={warehouse.id}>
                         {warehouse.name}
                         {warehouse.city ? ` — ${warehouse.city}` : ""}
-                        {" "} (ID: {warehouse.id})
                       </option>
                     ))}
                   </select>
@@ -682,12 +645,11 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                   <select
                     required
                     value={form.productSku}
-                    disabled={!!editingReceivedOrder}
                     onChange={(event) => handleProductChange(event.target.value)}
                   >
                     <option value="">Select product</option>
                     {products.map((product) => (
-                      <option key={product.sku} value={product.sku}>
+                      <option key={product.id} value={product.sku}>
                         {product.name} ({product.sku})
                       </option>
                     ))}
@@ -701,7 +663,6 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                     min="1"
                     step="1"
                     required
-                    disabled={!!editingReceivedOrder}
                     value={form.quantity}
                     onChange={(event) =>
                       setForm({ ...form, quantity: event.target.value })
@@ -716,7 +677,6 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                     min="0"
                     step="0.01"
                     required
-                    disabled={!!editingReceivedOrder}
                     value={form.unitPrice}
                     onChange={(event) =>
                       setForm({ ...form, unitPrice: event.target.value })
@@ -746,8 +706,8 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                     <input
                       type="date"
                       required
-                      value={form.expectedDate}
                       min={form.orderDate}
+                      value={form.expectedDate}
                       onChange={(event) =>
                         setForm({ ...form, expectedDate: event.target.value })
                       }
@@ -759,7 +719,6 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                   Order Status
                   <select
                     value={form.status}
-                    disabled={!!editingReceivedOrder}
                     onChange={(event) =>
                       setForm({
                         ...form,
@@ -787,10 +746,10 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                 </label>
               </div>
 
-              {form.status === "Received" && !editingReceivedOrder && (
+              {form.status === "Received" && (
                 <p className="purchase-error">
-                  Saving this order as Received will immediately add its
-                  quantity to the selected warehouse's stock.
+                  Saving as Received will immediately add this order's quantity
+                  to the selected warehouse stock.
                 </p>
               )}
 
@@ -800,7 +759,7 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                   <strong>
                     {formatCurrency(
                       (Number(form.quantity) || 0) *
-                        (Number(form.unitPrice) || 0)
+                      (Number(form.unitPrice) || 0)
                     )}
                   </strong>
                 </div>
@@ -814,6 +773,7 @@ setWarehouses(Array.isArray(warehousesData) ? warehousesData : []);
                   >
                     Cancel
                   </button>
+
                   <button
                     type="submit"
                     className="purchase-primary-btn"

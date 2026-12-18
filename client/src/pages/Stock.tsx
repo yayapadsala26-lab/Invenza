@@ -34,10 +34,13 @@ interface WarehouseItem {
 interface StockItem {
   id: number;
   productSku: string;
-  productName?: string;
+  productName: string;
   warehouseId: number;
-  warehouseName?: string;
+  warehouseName: string;
   quantity: number;
+  category?: string;
+  price?: number;
+  reorderLevel?: number;
 }
 
 type MovementType = "IN" | "OUT" | "ADJUST";
@@ -51,6 +54,8 @@ interface Movement {
   type: MovementType;
   quantity: number;
   date: string;
+  reference?: string;
+  notes?: string;
 }
 
 interface LegacyStockItem {
@@ -80,6 +85,34 @@ function readLegacyStock(key: string): LegacyStockItem[] {
   } catch {
     return [];
   }
+}
+
+function normalizeProducts(data: any): Product[] {
+  const rows = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.products)
+        ? data.products
+        : [];
+
+  return rows.map((item: any) => ({
+    sku: String(item.sku ?? ""),
+    name: String(item.name ?? item.productName ?? "Unnamed product"),
+    category: String(item.category ?? item.categoryName ?? ""),
+    price: Number(item.price ?? item.unit_price ?? 0),
+    stock: Number(item.stock ?? item.totalStock ?? 0),
+  }));
+}
+
+function normalizeWarehouses(data: any): WarehouseItem[] {
+  if (!Array.isArray(data)) return [];
+
+  return data.map((item: any) => ({
+    id: Number(item.id ?? item.warehouse_id),
+    name: String(item.name ?? item.warehouseName ?? "Unnamed warehouse"),
+    city: item.city ?? null,
+  }));
 }
 
 export default function Stock() {
@@ -119,25 +152,59 @@ export default function Stock() {
         fetch(`${API_URL}/stock/movements`),
       ]);
 
-      // Products API now supports pagination.
-      const productsData = await getResponse<
-        Product[] | { data: Product[] }
-      >(productsResponse);
+      const [
+        productsData,
+        warehousesData,
+        stockData,
+        movementsData,
+      ] = await Promise.all([
+        getResponse<any>(productsResponse),
+        getResponse<any>(warehousesResponse),
+        getResponse<any>(stockResponse),
+        getResponse<any>(movementsResponse),
+      ]);
 
-      const loadedProducts: Product[] = Array.isArray(productsData)
-        ? productsData
-        : Array.isArray(productsData?.data)
-          ? productsData.data
-          : [];
+      const loadedProducts = normalizeProducts(productsData);
+      const loadedWarehouses = normalizeWarehouses(warehousesData);
 
-      const loadedWarehouses =
-        await getResponse<WarehouseItem[]>(warehousesResponse);
+      let loadedStock: StockItem[] = Array.isArray(stockData)
+        ? stockData.map((item: any) => ({
+            id: Number(item.id),
+            productSku: String(item.productSku ?? item.sku ?? ""),
+            productName: String(
+              item.productName ?? item.name ?? "Unknown product"
+            ),
+            warehouseId: Number(item.warehouseId),
+            warehouseName: String(
+              item.warehouseName ?? item.warehouse ?? "Unknown warehouse"
+            ),
+            quantity: Number(item.quantity ?? 0),
+            category: item.category,
+            price: Number(item.price ?? 0),
+            reorderLevel: Number(item.reorderLevel ?? 0),
+          }))
+        : [];
 
-      let loadedStock = await getResponse<StockItem[]>(stockResponse);
-      let loadedMovements =
-        await getResponse<Movement[]>(movementsResponse);
+      let loadedMovements: Movement[] = Array.isArray(movementsData)
+        ? movementsData.map((item: any) => ({
+            id: Number(item.id),
+            productSku: String(item.productSku ?? item.sku ?? ""),
+            productName: String(
+              item.productName ?? item.name ?? "Unknown product"
+            ),
+            warehouseId: Number(item.warehouseId),
+            warehouseName: String(
+              item.warehouseName ?? item.warehouse ?? "Unknown warehouse"
+            ),
+            type: item.type as MovementType,
+            quantity: Number(item.quantity ?? 0),
+            date: item.date,
+            reference: item.reference,
+            notes: item.notes,
+          }))
+        : [];
 
-      // Migrate old browser stock records, if any remain.
+      // Migrate old browser stock records if they still exist.
       if (localStorage.getItem("invenza-stock") !== null) {
         const legacyRecords = readLegacyStock("invenza-stock");
         const unmatchedRecords: LegacyStockItem[] = [];
@@ -148,7 +215,8 @@ export default function Stock() {
           );
 
           const warehouseExists = loadedWarehouses.some(
-            (warehouse) => warehouse.id === Number(oldItem.warehouseId)
+            (warehouse) =>
+              warehouse.id === Number(oldItem.warehouseId)
           );
 
           if (!productExists || !warehouseExists) {
@@ -174,12 +242,12 @@ export default function Stock() {
             }),
           });
 
-          const created = await getResponse<StockItem>(response);
-          loadedStock = [...loadedStock, created];
+          await getResponse<any>(response);
         }
 
         if (unmatchedRecords.length > 0) {
           const previous = readLegacyStock("invenza-stock-unmatched");
+
           localStorage.setItem(
             "invenza-stock-unmatched",
             JSON.stringify([...previous, ...unmatchedRecords])
@@ -188,24 +256,55 @@ export default function Stock() {
 
         localStorage.removeItem("invenza-stock");
 
-        // Refresh after migration.
         const [updatedStockResponse, updatedMovementsResponse] =
           await Promise.all([
             fetch(`${API_URL}/stock`),
             fetch(`${API_URL}/stock/movements`),
           ]);
 
-        loadedStock = await getResponse<StockItem[]>(updatedStockResponse);
-        loadedMovements =
-          await getResponse<Movement[]>(updatedMovementsResponse);
+        const [updatedStock, updatedMovements] = await Promise.all([
+          getResponse<any>(updatedStockResponse),
+          getResponse<any>(updatedMovementsResponse),
+        ]);
+
+        loadedStock = Array.isArray(updatedStock)
+          ? updatedStock.map((item: any) => ({
+              id: Number(item.id),
+              productSku: String(item.productSku ?? item.sku ?? ""),
+              productName: String(item.productName ?? item.name ?? ""),
+              warehouseId: Number(item.warehouseId),
+              warehouseName: String(
+                item.warehouseName ?? item.warehouse ?? ""
+              ),
+              quantity: Number(item.quantity ?? 0),
+              category: item.category,
+              price: Number(item.price ?? 0),
+              reorderLevel: Number(item.reorderLevel ?? 0),
+            }))
+          : [];
+
+        loadedMovements = Array.isArray(updatedMovements)
+          ? updatedMovements.map((item: any) => ({
+              id: Number(item.id),
+              productSku: String(item.productSku ?? item.sku ?? ""),
+              productName: String(item.productName ?? item.name ?? ""),
+              warehouseId: Number(item.warehouseId),
+              warehouseName: String(
+                item.warehouseName ?? item.warehouse ?? ""
+              ),
+              type: item.type as MovementType,
+              quantity: Number(item.quantity ?? 0),
+              date: item.date,
+              reference: item.reference,
+              notes: item.notes,
+            }))
+          : [];
       }
 
       setProducts(loadedProducts);
-      setWarehouses(
-        Array.isArray(loadedWarehouses) ? loadedWarehouses : []
-      );
-      setStock(Array.isArray(loadedStock) ? loadedStock : []);
-      setMovements(Array.isArray(loadedMovements) ? loadedMovements : []);
+      setWarehouses(loadedWarehouses);
+      setStock(loadedStock);
+      setMovements(loadedMovements);
     } catch (err) {
       setPageError(
         err instanceof Error ? err.message : "Failed to load stock data."
@@ -219,19 +318,33 @@ export default function Stock() {
     void loadData();
   }, []);
 
-  const getProductName = (sku: string) =>
-    products.find((product) => product.sku === sku)?.name ?? "Unknown product";
+  const getProductName = (sku: string, savedName?: string) =>
+    savedName ||
+    products.find(
+      (product) => String(product.sku).trim() === String(sku).trim()
+    )?.name ||
+    "Unknown product";
 
-  const getWarehouseName = (id: number) =>
-    warehouses.find((warehouse) => warehouse.id === id)?.name ??
+  const getWarehouseName = (id: number, savedName?: string) =>
+    savedName ||
+    warehouses.find(
+      (warehouse) => warehouse.id === Number(id)
+    )?.name ||
     "Unknown warehouse";
 
   const filteredStock = useMemo(() => {
     const term = search.toLowerCase().trim();
 
     return stock.filter((item) => {
-      const productName = getProductName(item.productSku).toLowerCase();
-      const warehouseName = getWarehouseName(item.warehouseId).toLowerCase();
+      const productName = getProductName(
+        item.productSku,
+        item.productName
+      ).toLowerCase();
+
+      const warehouseName = getWarehouseName(
+        item.warehouseId,
+        item.warehouseName
+      ).toLowerCase();
 
       return (
         productName.includes(term) ||
@@ -250,14 +363,21 @@ export default function Stock() {
         item.productSku,
         item.warehouseName,
         item.type,
-      ].some((value) => value.toLowerCase().includes(term))
+      ].some((value) =>
+        String(value ?? "").toLowerCase().includes(term)
+      )
     );
   }, [movements, search]);
 
-  const totalUnits = stock.reduce((sum, item) => sum + item.quantity, 0);
+  const totalUnits = stock.reduce(
+    (sum, item) => sum + item.quantity,
+    0
+  );
 
   const lowStockCount = stock.filter(
-    (item) => item.quantity > 0 && item.quantity <= 10
+    (item) =>
+      item.quantity > 0 &&
+      item.quantity <= (item.reorderLevel || 10)
   ).length;
 
   const outOfStockCount = stock.filter(
@@ -279,7 +399,9 @@ export default function Stock() {
     setError("");
   };
 
-  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (
+    event: React.FormEvent<HTMLFormElement>
+  ) => {
     event.preventDefault();
     setError("");
 
@@ -319,26 +441,30 @@ export default function Stock() {
         }),
       });
 
-      await getResponse<Movement>(response);
+      await getResponse<any>(response);
 
       setIsModalOpen(false);
       setQuantity("");
       await loadData();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Failed to record stock movement."
+        err instanceof Error
+          ? err.message
+          : "Failed to record stock movement."
       );
     } finally {
       setSaving(false);
     }
   };
 
-  const getStockStatus = (amount: number) => {
+  const getStockStatus = (amount: number, reorderLevel?: number) => {
+    const threshold = reorderLevel || 10;
+
     if (amount === 0) {
       return { label: "Out of Stock", className: "stock-out" };
     }
 
-    if (amount <= 10) {
+    if (amount <= threshold) {
       return { label: "Low Stock", className: "stock-low" };
     }
 
@@ -356,7 +482,7 @@ export default function Stock() {
       return `${movement.quantity > 0 ? "+" : ""}${movement.quantity}`;
     }
 
-    return movement.quantity.toLocaleString();
+    return Math.abs(movement.quantity).toLocaleString();
   };
 
   return (
@@ -433,7 +559,11 @@ export default function Stock() {
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <button
             type="button"
-            className={activeTab === "current" ? "primary-btn" : "stock-cancel-btn"}
+            className={
+              activeTab === "current"
+                ? "primary-btn"
+                : "stock-cancel-btn"
+            }
             onClick={() => setActiveTab("current")}
           >
             <Boxes size={17} />
@@ -442,7 +572,11 @@ export default function Stock() {
 
           <button
             type="button"
-            className={activeTab === "history" ? "primary-btn" : "stock-cancel-btn"}
+            className={
+              activeTab === "history"
+                ? "primary-btn"
+                : "stock-cancel-btn"
+            }
             onClick={() => setActiveTab("history")}
           >
             <History size={17} />
@@ -498,22 +632,34 @@ export default function Stock() {
                 {loading ? (
                   <tr>
                     <td colSpan={4}>
-                      <div className="stock-empty">Loading stock records...</div>
+                      <div className="stock-empty">
+                        Loading stock records...
+                      </div>
                     </td>
                   </tr>
                 ) : filteredStock.length > 0 ? (
                   filteredStock.map((item) => {
-                    const status = getStockStatus(item.quantity);
+                    const status = getStockStatus(
+                      item.quantity,
+                      item.reorderLevel
+                    );
 
                     return (
-                      <tr key={item.id}>
+                      <tr
+                        key={`${item.productSku}-${item.warehouseId}`}
+                      >
                         <td>
                           <div className="stock-product-cell">
                             <div className="stock-product-icon">
                               <Package size={18} />
                             </div>
                             <div>
-                              <strong>{getProductName(item.productSku)}</strong>
+                              <strong>
+                                {getProductName(
+                                  item.productSku,
+                                  item.productName
+                                )}
+                              </strong>
                               <small>{item.productSku}</small>
                             </div>
                           </div>
@@ -522,7 +668,10 @@ export default function Stock() {
                         <td>
                           <div className="stock-warehouse-cell">
                             <Warehouse size={16} />
-                            {getWarehouseName(item.warehouseId)}
+                            {getWarehouseName(
+                              item.warehouseId,
+                              item.warehouseName
+                            )}
                           </div>
                         </td>
 
@@ -533,7 +682,9 @@ export default function Stock() {
                         </td>
 
                         <td>
-                          <span className={`stock-status ${status.className}`}>
+                          <span
+                            className={`stock-status ${status.className}`}
+                          >
                             {status.label}
                           </span>
                         </td>
@@ -579,7 +730,9 @@ export default function Stock() {
           <div className="stock-panel-heading">
             <div>
               <h2>Stock Movement History</h2>
-              <p>Every recorded stock-in, stock-out and adjustment.</p>
+              <p>
+                Every recorded stock-in, stock-out and adjustment.
+              </p>
             </div>
           </div>
 
@@ -599,7 +752,9 @@ export default function Stock() {
                 {loading ? (
                   <tr>
                     <td colSpan={5}>
-                      <div className="stock-empty">Loading movement history...</div>
+                      <div className="stock-empty">
+                        Loading movement history...
+                      </div>
                     </td>
                   </tr>
                 ) : filteredMovements.length > 0 ? (
@@ -611,7 +766,12 @@ export default function Stock() {
                             <Package size={18} />
                           </div>
                           <div>
-                            <strong>{movement.productName}</strong>
+                            <strong>
+                              {getProductName(
+                                movement.productSku,
+                                movement.productName
+                              )}
+                            </strong>
                             <small>{movement.productSku}</small>
                           </div>
                         </div>
@@ -620,7 +780,10 @@ export default function Stock() {
                       <td>
                         <div className="stock-warehouse-cell">
                           <Warehouse size={16} />
-                          {movement.warehouseName}
+                          {getWarehouseName(
+                            movement.warehouseId,
+                            movement.warehouseName
+                          )}
                         </div>
                       </td>
 
@@ -712,7 +875,10 @@ export default function Stock() {
       </section>
 
       {isModalOpen && (
-        <div className="stock-modal-overlay" onClick={closeModal}>
+        <div
+          className="stock-modal-overlay"
+          onClick={closeModal}
+        >
           <div
             className="stock-modal"
             onClick={(event) => event.stopPropagation()}
@@ -750,7 +916,9 @@ export default function Stock() {
                 <select
                   value={movementType}
                   onChange={(event) =>
-                    setMovementType(event.target.value as MovementType)
+                    setMovementType(
+                      event.target.value as MovementType
+                    )
                   }
                 >
                   <option value="IN">Stock In</option>
@@ -763,16 +931,22 @@ export default function Stock() {
                 <label>Product *</label>
                 <select
                   value={productSku}
-                  onChange={(event) => setProductSku(event.target.value)}
+                  onChange={(event) =>
+                    setProductSku(event.target.value)
+                  }
                   required
                 >
                   <option value="">Select a product</option>
                   {products.map((product) => (
-                    <option key={product.sku} value={product.sku}>
+                    <option
+                      key={product.sku}
+                      value={product.sku}
+                    >
                       {product.name} ({product.sku})
                     </option>
                   ))}
                 </select>
+
                 {products.length === 0 && (
                   <small className="stock-help">
                     Add a product on the Products page first.
@@ -784,16 +958,22 @@ export default function Stock() {
                 <label>Warehouse *</label>
                 <select
                   value={warehouseId}
-                  onChange={(event) => setWarehouseId(event.target.value)}
+                  onChange={(event) =>
+                    setWarehouseId(event.target.value)
+                  }
                   required
                 >
                   <option value="">Select a warehouse</option>
                   {warehouses.map((warehouse) => (
-                    <option key={warehouse.id} value={warehouse.id}>
+                    <option
+                      key={warehouse.id}
+                      value={warehouse.id}
+                    >
                       {warehouse.name} — {warehouse.city || "No city"}
                     </option>
                   ))}
                 </select>
+
                 {warehouses.length === 0 && (
                   <small className="stock-help">
                     Add a warehouse on the Warehouses page first.
@@ -807,6 +987,7 @@ export default function Stock() {
                     ? "New Counted Quantity *"
                     : "Quantity *"}
                 </label>
+
                 <input
                   type="number"
                   min="0"
@@ -817,9 +998,12 @@ export default function Stock() {
                       : "Enter quantity"
                   }
                   value={quantity}
-                  onChange={(event) => setQuantity(event.target.value)}
+                  onChange={(event) =>
+                    setQuantity(event.target.value)
+                  }
                   required
                 />
+
                 {movementType === "ADJUST" && (
                   <small className="stock-help">
                     Enter the final physical quantity, not the difference.
@@ -827,7 +1011,9 @@ export default function Stock() {
                 )}
               </div>
 
-              {error && <p className="stock-error">{error}</p>}
+              {error && (
+                <p className="stock-error">{error}</p>
+              )}
 
               <div className="stock-form-actions">
                 <button
